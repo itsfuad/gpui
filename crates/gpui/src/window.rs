@@ -5935,15 +5935,20 @@ impl Window {
 
         // shortcut: rasterizes during paint like `paint_svg`, so a large SVG resized every frame
         // is rasterized every frame; move it off the paint path if that shows up in profiles.
-        let data = match &data.svg_rasters {
+        let (data, raster_bounds) = match &data.svg_rasters {
             Some(svg_rasters) => {
-                let raster_size = self.snap_bounds(image_bounds).size.map(DevicePixels::from);
+                let snapped_image_bounds = self.snap_bounds(image_bounds);
+                let raster_size = snapped_image_bounds.size.map(DevicePixels::from);
                 if raster_size.is_zero() {
                     return Ok(());
                 }
-                svg_rasters.raster(raster_size)?
+                let raster = svg_rasters.raster(raster_size)?;
+                // A raster capped below its painted size is cropped by ratio, like a bitmap.
+                let raster_bounds =
+                    (raster.size(frame_index) == raster_size).then_some(snapped_image_bounds);
+                (raster, raster_bounds)
             }
-            None => data,
+            None => (data, None),
         };
         let params = RenderImageParams {
             image_id: data.id,
@@ -5983,6 +5988,18 @@ impl Window {
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
+        } else if let Some(raster_bounds) = raster_bounds {
+            // Crop at the device-pixel edges the sprite is drawn at, so the raster stays
+            // texel for texel instead of stretching by a pixel.
+            let offset =
+                (visible_bounds_snapped.origin - raster_bounds.origin).map(DevicePixels::from);
+            AtlasTile {
+                bounds: Bounds {
+                    origin: tile.bounds.origin + offset,
+                    size: visible_bounds_snapped.size.map(DevicePixels::from),
+                },
+                ..tile
+            }
         } else {
             let x_offset_ratio =
                 (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;

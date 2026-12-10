@@ -826,7 +826,8 @@ impl From<image::ImageError> for ImageCacheError {
 mod tests {
     use super::*;
     use crate::{
-        IntoElement, ParentElement as _, SvgRasters, TestAppContext, canvas, div, point, px, size,
+        Corners, IntoElement, ParentElement as _, SvgRasters, TestAppContext, canvas, div, point,
+        px, size,
     };
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
@@ -957,6 +958,80 @@ mod tests {
         window.update(|window, _| window.drop_image(image.clone()).unwrap());
 
         assert!(!window.update(|window, _| window.has_image_atlas_entry(&raster)));
+    }
+
+    #[gpui::test]
+    fn clipped_svg_image_is_cropped_at_its_snapped_edges(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_svg_image();
+        let snap = |bounds: Bounds<Pixels>, scale_factor: f32| {
+            [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+                .map(|edge| crate::util::round_to_device_pixel(edge.0, scale_factor) as i32)
+        };
+        let mut misaligned = Vec::new();
+        for scale_factor in [1.25, 1.5] {
+            window.simulate_scale_factor_change(scale_factor);
+            for (x, y, width) in [(0.3, 0.7, 20.4), (1.5, 0.5, 17.3), (2.7, 3.3, 21.1)] {
+                // A square image centered in and clipped by a shorter box, as `ObjectFit::Cover` does.
+                let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(13.)));
+                let image_bounds = ObjectFit::Cover.get_bounds(bounds, image.size(0));
+                window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                    let image = image.clone();
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            for clip in [image_bounds, bounds] {
+                                window
+                                    .paint_image(
+                                        clip,
+                                        image_bounds,
+                                        Corners::default(),
+                                        image.clone(),
+                                        0,
+                                        false,
+                                    )
+                                    .unwrap();
+                            }
+                        },
+                    )
+                    .size_full()
+                    .into_any_element()
+                });
+                let (full_tile, clipped) = window.update(|window, _| {
+                    let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                    let [.., full, clipped] = sprites.as_slice() else {
+                        panic!("both paints should insert a sprite");
+                    };
+                    (full.tile.bounds, *clipped)
+                });
+
+                let [image_left, image_top, ..] = snap(image_bounds, scale_factor);
+                let [left, top, right, bottom] = snap(bounds, scale_factor);
+                assert_eq!(
+                    clipped.bounds.origin.map(|value| value.0 as i32),
+                    point(left, top),
+                );
+                let crop = (
+                    clipped.tile.bounds.origin.x.0 - full_tile.origin.x.0,
+                    clipped.tile.bounds.origin.y.0 - full_tile.origin.y.0,
+                    clipped.tile.bounds.size.width.0,
+                    clipped.tile.bounds.size.height.0,
+                );
+                let expected = (
+                    left - image_left,
+                    top - image_top,
+                    right - left,
+                    bottom - top,
+                );
+                if crop != expected {
+                    misaligned.push((scale_factor, x, y, width, crop, expected));
+                }
+            }
+        }
+        assert!(
+            misaligned.is_empty(),
+            "(scale, x, y, width, crop, expected) not texel for texel: {misaligned:?}"
+        );
     }
 
     #[gpui::test]
