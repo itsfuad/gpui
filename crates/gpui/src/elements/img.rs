@@ -628,8 +628,6 @@ impl Asset for ImageAssetLoader {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let client = cx.http_client();
-        // TODO: Can we make SVGs always rescale?
-        // let scale_factor = cx.scale_factor();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         async move {
@@ -827,7 +825,9 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use crate::{
+        IntoElement, ParentElement as _, SvgRasters, TestAppContext, canvas, div, point, px, size,
+    };
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
 
@@ -867,6 +867,96 @@ mod tests {
             .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 img(ImageSource::Render(test_image(0))).into_any_element()
             });
+    }
+
+    fn test_svg_image() -> Arc<RenderImage> {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect x="4" y="4" width="16" height="16" fill="#f00"/></svg>"##;
+        crate::SvgRenderer::new(Arc::new(()))
+            .render_single_frame(svg, 1.0)
+            .expect("test SVG should render")
+    }
+
+    #[gpui::test]
+    fn svg_image_is_rasterized_at_its_painted_size(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_svg_image();
+
+        // A 24px SVG drawn at 12px and at 40px. A tile the size of the sprite is drawn
+        // texel for texel, so the GPU never filters the SVG's antialiased edges.
+        for painted_size in [px(12.), px(40.)] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .size(painted_size)
+                    .into_any_element()
+            });
+
+            let (sprite_size, tile_size) = window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("svg image should paint a sprite");
+                (sprite.bounds.size, sprite.tile.bounds.size)
+            });
+            assert_eq!(
+                (tile_size.width.0, tile_size.height.0),
+                (sprite_size.width.0 as i32, sprite_size.height.0 as i32),
+                "an SVG drawn at {painted_size:?} should be rasterized at its device size",
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn svg_image_repainted_at_the_same_size_reuses_its_raster(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_svg_image();
+        let mut tiles = Vec::new();
+        for _ in 0..2 {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .size(px(40.))
+                    .into_any_element()
+            });
+            tiles.push(window.update(|window, _| {
+                let tile = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("svg image should paint a sprite")
+                    .tile;
+                (tile.texture_id, tile.bounds)
+            }));
+        }
+
+        assert_eq!(tiles[0], tiles[1]);
+        let rasters = image.svg_rasters.as_ref().map(SvgRasters::rasters);
+        assert_eq!(rasters.map(|rasters| rasters.len()), Some(1));
+    }
+
+    #[gpui::test]
+    fn dropping_svg_image_drops_its_painted_rasters(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_svg_image();
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .size(px(40.))
+                .into_any_element()
+        });
+        let raster = image
+            .svg_rasters
+            .as_ref()
+            .and_then(|svg_rasters| svg_rasters.rasters().first().cloned())
+            .expect("painting should rasterize the SVG at its painted size");
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div().into_any_element()
+        });
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&raster)));
+
+        window.update(|window, _| window.drop_image(image.clone()).unwrap());
+
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&raster)));
     }
 
     #[gpui::test]

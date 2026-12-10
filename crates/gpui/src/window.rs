@@ -20,12 +20,12 @@ use crate::{
     PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
     RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SvgRasters,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -5933,6 +5933,18 @@ impl Window {
             return Ok(());
         }
 
+        // shortcut: rasterizes during paint like `paint_svg`, so a large SVG resized every frame
+        // is rasterized every frame; move it off the paint path if that shows up in profiles.
+        let data = match &data.svg_rasters {
+            Some(svg_rasters) => {
+                let raster_size = self.snap_bounds(image_bounds).size.map(DevicePixels::from);
+                if raster_size.is_zero() {
+                    return Ok(());
+                }
+                svg_rasters.raster(raster_size)?
+            }
+            None => data,
+        };
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -6053,12 +6065,19 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        self.image_atlas_cache.request_drop(
-            &data,
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
-        );
+        let svg_rasters = data
+            .svg_rasters
+            .as_ref()
+            .map(SvgRasters::rasters)
+            .unwrap_or_default();
+        for image in std::iter::once(&data).chain(&svg_rasters) {
+            self.image_atlas_cache.request_drop(
+                image,
+                self.sprite_atlas.as_ref(),
+                &self.rendered_frame.painted_images,
+                &self.next_frame.painted_images,
+            );
+        }
 
         Ok(())
     }

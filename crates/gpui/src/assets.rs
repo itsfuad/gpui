@@ -1,4 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
+use crate::{DevicePixels, Pixels, Result, SharedString, Size, SvgRasters, size};
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -45,6 +45,9 @@ pub struct RenderImage {
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
+    /// The parsed SVG this image was rasterized from, if any, so it can be
+    /// rasterized again at the size it is painted at.
+    pub(crate) svg_rasters: Option<SvgRasters>,
     data: SmallVec<[Frame; 1]>,
 }
 
@@ -64,6 +67,7 @@ impl RenderImage {
         Self {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
+            svg_rasters: None,
             data: data.into(),
         }
     }
