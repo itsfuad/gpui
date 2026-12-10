@@ -361,7 +361,7 @@ impl SvgRasters {
         let rgba = if factor == 1 {
             pixmap.take()
         } else {
-            downsample_premultiplied(pixmap.data(), pixmap.width() as usize, factor as usize)
+            downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
         };
         let image = Arc::new(image_from_premultiplied(width, height, rgba, 1.0));
         // Dropping the oldest raster lets the window evict its atlas tile once it is not painted.
@@ -398,30 +398,34 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
     ))
 }
 
-/// How many pixels per side [`SvgRasters`] renders for each pixel it keeps.
-const SUPERSAMPLE: i32 = SMOOTH_SVG_SCALE_FACTOR as i32;
+/// How many pixels per side [`SvgRasters`] renders for each pixel it keeps;
+/// [`downsample_premultiplied`] averages blocks of this size.
+const SUPERSAMPLE: i32 = 2;
 
-/// Averages each `block`-square of premultiplied RGBA pixels into one pixel.
+/// Averages each 2x2 block of premultiplied RGBA pixels into one pixel.
 ///
 /// Averaging premultiplied values weighs each color by its coverage, so transparent pixels
 /// don't darken the edge and two colors separated by a gap don't muddy each other.
-fn downsample_premultiplied(rgba: &[u8], width: usize, block: usize) -> Vec<u8> {
-    let height = rgba.len() / 4 / width;
-    let (out_width, out_height) = (width / block, height / block);
-    let mut out = Vec::with_capacity(out_width * out_height * 4);
-    for out_y in 0..out_height {
-        for out_x in 0..out_width {
-            let mut sum = [0u32; 4];
-            for y in out_y * block..(out_y + 1) * block {
-                for x in out_x * block..(out_x + 1) * block {
-                    let pixel = &rgba[(y * width + x) * 4..][..4];
-                    for channel in 0..4 {
-                        sum[channel] += pixel[channel] as u32;
-                    }
-                }
+fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
+    let row = width * 4;
+    let mut out = vec![0; rgba.len() / 4];
+    for (rows, out_row) in rgba
+        .chunks_exact(row * 2)
+        .zip(out.chunks_exact_mut(row / 2))
+    {
+        let (top, bottom) = rows.split_at(row);
+        for ((top, bottom), pixel) in top
+            .chunks_exact(8)
+            .zip(bottom.chunks_exact(8))
+            .zip(out_row.chunks_exact_mut(4))
+        {
+            for channel in 0..4 {
+                let sum = u16::from(top[channel])
+                    + u16::from(top[channel + 4])
+                    + u16::from(bottom[channel])
+                    + u16::from(bottom[channel + 4]);
+                pixel[channel] = ((sum + 2) / 4) as u8;
             }
-            let count = (block * block) as u32;
-            out.extend(sum.map(|total| ((total + count / 2) / count) as u8));
         }
     }
     out
