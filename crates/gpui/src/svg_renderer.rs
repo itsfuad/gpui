@@ -1,7 +1,7 @@
 use crate::ImageFrame;
 use crate::{
     AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
-    RenderImage, Result, SharedString, Size, TextSystem,
+    RenderImage, Result, ScaledPixels, SharedString, Size, TextSystem,
     file_system::{FileSystem, ReadLimit},
     size, swap_rgba_pa_to_bgra,
 };
@@ -16,7 +16,7 @@ use std::{
 };
 use usvg::{FontData, FontKey, FontResolver};
 
-/// When rendering SVGs, we render them at twice the size to get a higher-quality result.
+/// Scale used when supersampling SVGs.
 pub const SMOOTH_SVG_SCALE_FACTOR: f32 = 2.;
 
 #[derive(Clone, PartialEq, Hash, Eq)]
@@ -231,8 +231,8 @@ impl SvgRenderer {
 
     /// Renders the given bytes into an image buffer.
     ///
-    /// Unlike an image from [`Self::render_parsed`], it is rasterized again at the size
-    /// it is painted at. The initial bitmap sets its layout size.
+    /// Vector-only SVGs are rasterized again at their painted size. SVGs containing
+    /// raster images reuse the initial bitmap to avoid decoding them during paint.
     pub fn render_single_frame(
         &self,
         bytes: &[u8],
@@ -248,17 +248,26 @@ impl SvgRenderer {
     ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
         anyhow::ensure!(!params.size.is_zero(), "can't render at a zero size");
 
-        let size = SvgSize::Size(params.size);
-        let pixmap = match content {
+        let parsed;
+        let svg = match content {
             SvgContent::Embedded => {
                 let Some(bytes) = self.asset_source.load(&params.path)? else {
                     return Ok(None);
                 };
-                self.render_pixmap(&bytes, size)?
+                parsed = self.parse_svg(&bytes)?;
+                &parsed
             }
-            SvgContent::Bytes(bytes) => self.render_pixmap(bytes, size)?,
-            SvgContent::Parsed(svg) => rasterize_tree(&svg.0, size)?,
+            SvgContent::Bytes(bytes) => {
+                parsed = self.parse_svg(bytes)?;
+                &parsed
+            }
+            SvgContent::Parsed(svg) => svg,
         };
+        let intrinsic = svg.0.size();
+        let width = ScaledPixels::from(params.size.width);
+        let height = intrinsic.height() * (width.0 / intrinsic.width());
+        let target = size(width, ScaledPixels(height));
+        let (pixmap, _) = svg.paint_pixmap(target)?;
         let size = Size::new(
             DevicePixels(pixmap.width() as i32),
             DevicePixels(pixmap.height() as i32),
@@ -266,21 +275,32 @@ impl SvgRenderer {
         let alpha_mask = pixmap.pixels().iter().map(|p| p.alpha()).collect();
         Ok(Some((size, alpha_mask)))
     }
-
-    fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
-        let ParsedSvg(tree) = self.parse_svg(bytes)?;
-        rasterize_tree(&tree, size)
-    }
 }
 
-/// The largest raster side, in device pixels, that painted SVGs supersample.
-const MAX_SUPERSAMPLED_SIZE: i32 = 256;
-const SUPERSAMPLE: i32 = 2;
+fn contains_raster_image(group: &usvg::Group) -> bool {
+    group.children().iter().any(|node| {
+        if let usvg::Node::Image(image) = node
+            && !matches!(image.kind(), usvg::ImageKind::SVG(_))
+        {
+            return true;
+        }
+        if let usvg::Node::Group(child) = node
+            && contains_raster_image(child)
+        {
+            return true;
+        }
+        let mut found = false;
+        node.subroots(|root| found = found || contains_raster_image(root));
+        found
+    })
+}
 
 impl ParsedSvg {
     pub(crate) fn into_image(self, scale_factor: f32) -> Result<Arc<RenderImage>, usvg::Error> {
         let mut image = rasterize_image(&self.0, SvgSize::ScaleFactor(scale_factor))?;
-        image.svg = Some(Arc::new(self));
+        if !contains_raster_image(self.0.root()) {
+            image.svg = Some(Arc::new(self));
+        }
         Ok(Arc::new(image))
     }
 
@@ -301,31 +321,47 @@ impl ParsedSvg {
         size(DevicePixels(width as i32), DevicePixels(height as i32))
     }
 
+    /// The GPU filters supersampled masks. Color images are averaged before
+    /// converting to straight alpha, so transparent pixels don't darken edges.
+    fn paint_pixmap(&self, target: Size<ScaledPixels>) -> Result<(Pixmap, f32), usvg::Error> {
+        const MAX_SUPERSAMPLED_PIXELS: f32 = 256. * 256.;
+        let pixels = target.width.0 * target.height.0;
+        let scale = if pixels <= MAX_SUPERSAMPLED_PIXELS
+            && target.width.0.max(target.height.0) <= MAX_SIZE / SMOOTH_SVG_SCALE_FACTOR
+        {
+            SMOOTH_SVG_SCALE_FACTOR
+        } else {
+            1.
+        };
+        let width = target.width.0 * scale;
+        let height = if scale == 1. {
+            target.height.0.round()
+        } else {
+            target.height.0 * scale
+        };
+        let height = if target.height.0 > 0. {
+            height.max(1.)
+        } else {
+            height
+        };
+        let pixmap = rasterize_at_size(&self.0, width, height)?;
+        Ok((pixmap, scale))
+    }
+
     /// Rasterizes in straight BGRA for the image atlas.
     pub(crate) fn rasterize_for_paint(
         &self,
         requested_size: Size<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>), usvg::Error> {
         let requested_size = Self::paint_raster_size(requested_size);
-        let factor = if requested_size.width.0.max(requested_size.height.0) <= MAX_SUPERSAMPLED_SIZE
-        {
-            SUPERSAMPLE
-        } else {
-            1
-        };
-        let pixmap = rasterize_tree(
-            &self.0,
-            SvgSize::ExactSize(requested_size.map(|length| DevicePixels(length.0 * factor))),
-        )?;
-        let width = pixmap.width() / factor as u32;
-        let height = pixmap.height() / factor as u32;
-        let mut bytes = if factor == 1 {
+        let (pixmap, scale) = self.paint_pixmap(requested_size.map(ScaledPixels::from))?;
+        let mut bytes = if scale == 1. {
             pixmap.take()
         } else {
             downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
         };
         convert_to_bgra(&mut bytes);
-        Ok((size(width.into(), height.into()), bytes))
+        Ok((requested_size, bytes))
     }
 }
 
@@ -354,6 +390,7 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
 /// Averaging premultiplied values weighs each color by its coverage, so transparent pixels
 /// don't darken the edge and two colors separated by a gap don't muddy each other.
 fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
+    const { assert!(SMOOTH_SVG_SCALE_FACTOR == 2.) }
     let row = width * 4;
     let mut out = vec![0; rgba.len() / 4];
     for (rows, out_row) in rgba
@@ -408,7 +445,11 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
     };
+    rasterize_at_size(tree, width, height)
+}
 
+fn rasterize_at_size(tree: &usvg::Tree, width: f32, height: f32) -> Result<Pixmap, usvg::Error> {
+    let svg_size = tree.size();
     if width > MAX_SIZE {
         log::warn!("Attempted to render pixmap where width ({width}) > MAX_SIZE ({MAX_SIZE})");
     }
@@ -675,13 +716,25 @@ mod tests {
     }
 
     #[test]
+    fn wide_svg_supersamples_within_the_pixel_budget() -> Result<()> {
+        let svg = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="128"><rect width=".5" height=".5"/><rect x=".5" y=".5" width=".5" height=".5"/></svg>"#,
+        )?;
+        let target = size(DevicePixels(512), DevicePixels(128));
+        let (dimensions, bytes) = svg.rasterize_for_paint(target)?;
+        assert_eq!(dimensions, target);
+        assert_eq!(bytes[3], 128);
+        Ok(())
+    }
+
+    #[test]
     fn large_svg_raster_has_the_requested_size() -> Result<()> {
         // Large rasters skip supersampling, so they take a different path than icons.
         let image = test_renderer().render_single_frame(
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="2" fill="#ff0000"/></svg>"##,
             1.0,
         )?;
-        let size = Size::new(DevicePixels(MAX_SUPERSAMPLED_SIZE + 1), DevicePixels(300));
+        let size = Size::new(DevicePixels(257), DevicePixels(300));
         let (raster_size, bytes) = image.svg.as_ref().unwrap().rasterize_for_paint(size)?;
 
         assert_eq!(raster_size, size);
@@ -906,7 +959,8 @@ mod tests {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="60"><text xml:space="preserve" x="10" y="45" font-family="IBM Plex Sans" font-size="40">{text}</text></svg>"#
         );
-        let pixmap = renderer.render_pixmap(svg.as_bytes(), SvgSize::ScaleFactor(1.))?;
+        let svg = renderer.parse_svg(svg.as_bytes())?;
+        let pixmap = rasterize_tree(&svg.0, SvgSize::ScaleFactor(1.))?;
         let width = pixmap.width() as usize;
         let inked_columns = (0..width)
             .filter(|column| {

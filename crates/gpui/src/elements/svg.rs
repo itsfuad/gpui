@@ -358,9 +358,10 @@ mod tests {
                     path: svg.atlas_path.clone(),
                     size: size(DevicePixels(width), DevicePixels(width / 2)),
                 };
-                let (_, alpha) = cx.svg_renderer().render_alpha_mask(&params, SvgContent::Parsed(&svg.document)).unwrap().unwrap();
-                assert_eq!(alpha[width as usize / 2], 255);
-                assert_eq!(alpha[width as usize - 1], 0);
+                let (raster_size, alpha) = cx.svg_renderer().render_alpha_mask(&params, SvgContent::Parsed(&svg.document)).unwrap().unwrap();
+                let width = usize::from(raster_size.width);
+                assert_eq!(alpha[width / 2], 255);
+                assert_eq!(alpha[width - 1], 0);
             }
             let result = cx.fetch_asset::<ImageAssetLoader>(&denied);
             assert!(matches!(
@@ -404,6 +405,93 @@ mod tests {
 
     const SQUARE_SVG: &[u8] =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
+
+    #[crate::test]
+    fn svg_mask_centers_using_the_fractional_fitted_height(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        window.draw(crate::Point::default(), size(px(16.), px(16.)), |_, _| {
+            svg()
+                .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"><rect width="24" height="16"/></svg>"#)
+                .size_full()
+                .text_color(red())
+        });
+        window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .monochrome_sprites
+                .last()
+                .unwrap();
+            assert_eq!(
+                sprite.bounds.origin.map(DevicePixels::from),
+                crate::point(DevicePixels(0), DevicePixels(3))
+            );
+            assert_eq!(
+                sprite.bounds.size.map(DevicePixels::from),
+                size(DevicePixels(16), DevicePixels(11))
+            );
+            assert_eq!(
+                sprite.tile.bounds.size,
+                size(DevicePixels(32), DevicePixels(21))
+            );
+        });
+    }
+
+    #[crate::test]
+    fn svg_mask_preserves_thin_width_fitted_images(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        window.draw(crate::Point::default(), size(px(512.), px(512.)), |_, _| {
+            svg()
+                .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1"><rect width="1024" height="1"/></svg>"#)
+                .size_full()
+                .text_color(red())
+        });
+        window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .monochrome_sprites
+                .last()
+                .unwrap();
+            assert_eq!(
+                sprite.bounds.size.map(DevicePixels::from),
+                size(DevicePixels(512), DevicePixels(1))
+            );
+        });
+    }
+
+    #[crate::test]
+    fn svg_mask_sampling_preserves_painted_size(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        for (width, height, scale) in [(256, 256, 2), (512, 128, 2), (512, 129, 1)] {
+            let data = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><rect width="1" height="1"/></svg>"#
+            );
+            let bounds = size(px(width as f32), px(height as f32));
+            window.draw(crate::Point::default(), bounds, |_, _| {
+                svg().data(data.as_bytes()).size_full().text_color(red())
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .monochrome_sprites
+                    .last()
+                    .unwrap();
+                assert_eq!(
+                    sprite.bounds.size.map(DevicePixels::from),
+                    size(DevicePixels(width), DevicePixels(height))
+                );
+                assert_eq!(
+                    sprite.tile.bounds.size,
+                    size(DevicePixels(width * scale), DevicePixels(height * scale))
+                );
+            });
+        }
+    }
 
     struct AnimatedSvgView {
         transformation: TimedTransformation,
