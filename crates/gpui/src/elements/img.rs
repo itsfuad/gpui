@@ -475,26 +475,39 @@ mod tests {
 
     #[gpui::test]
     fn svg_with_embedded_bitmap_reuses_the_loaded_frame(cx: &mut TestAppContext) {
-        let image = cx.read(App::svg_renderer).render_single_frame(
-            br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
-                <g opacity=".8"><image width="8" height="8" href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="/></g>
-            </svg>"#,
-            1.,
-        ).unwrap();
-        let window = cx.add_empty_window();
-        window.simulate_scale_factor_change(1.);
-        window.update(|window, cx| {
-            window.replace_root(cx, |_, _| SvgImageView {
-                image: image.clone(),
-                sizes: vec![size(px(32.), px(32.)), size(px(64.), px(64.))],
+        let bitmap = r#"<image width="8" height="8" href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="/>"#;
+        for content in [
+            format!(r#"<g opacity=".8">{bitmap}</g>"#),
+            format!(
+                r#"<defs>
+                <mask id="a" mask="url(#b)"><rect width="8" height="8" fill="white"/></mask>
+                <mask id="b" mask="url(#c)"><rect width="8" height="8" fill="white"/></mask>
+                <mask id="c">{bitmap}</mask>
+            </defs><rect width="8" height="8" mask="url(#a)"/>"#
+            ),
+        ] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{content}</svg>"#
+            );
+            let image = cx
+                .read(App::svg_renderer)
+                .render_single_frame(svg.as_bytes(), 1.)
+                .unwrap();
+            let window = cx.add_empty_window();
+            window.simulate_scale_factor_change(1.);
+            window.update(|window, cx| {
+                window.replace_root(cx, |_, _| SvgImageView {
+                    image: image.clone(),
+                    sizes: vec![size(px(32.), px(32.)), size(px(64.), px(64.))],
+                });
+                window.draw(cx).clear(cx);
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                assert_eq!(sprites.len(), 2);
+                assert_eq!(sprites[0].tile.bounds.size, image.size(0));
+                assert_eq!(sprites[0].tile, sprites[1].tile);
+                assert!(image.svg.is_none());
             });
-            window.draw(cx).clear(cx);
-            let sprites = &window.rendered_frame.scene.polychrome_sprites;
-            assert_eq!(sprites.len(), 2);
-            assert_eq!(sprites[0].tile.bounds.size, image.size(0));
-            assert_eq!(sprites[0].tile, sprites[1].tile);
-            assert!(image.svg.is_none());
-        });
+        }
     }
 
     struct SvgImageView {
