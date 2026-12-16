@@ -157,7 +157,7 @@ async fn closing_releases_the_root_and_window_text_system(cx: &mut AsyncApp) {
     assert!(text_system.upgrade().is_none());
 }
 
-struct CountRenders(Rc<Cell<usize>>);
+pub(crate) struct CountRenders(pub(crate) Rc<Cell<usize>>);
 
 impl Render for CountRenders {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

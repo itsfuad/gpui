@@ -1,20 +1,7 @@
 use super::Probe;
+use crate::x11::x11_window;
 use async_process::Command;
 use gpui::{AsyncApp, Pixels, Point, WindowHandle};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-fn x11_window(handle: WindowHandle<Probe>, cx: &mut AsyncApp) -> String {
-    handle
-        .update(cx, |_, window, _| {
-            let RawWindowHandle::Xcb(raw) =
-                HasWindowHandle::window_handle(window).unwrap().as_raw()
-            else {
-                panic!("expected an XCB window");
-            };
-            raw.window.to_string()
-        })
-        .unwrap()
-}
 
 pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     assert!(crate::runner::isolated_display(cx));

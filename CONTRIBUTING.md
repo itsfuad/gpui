@@ -82,8 +82,9 @@ disrupt the desktop. They are ignored by default. On a dedicated desktop, run
 `GPUI_TEST_WINDOW_MANAGER=1 cargo test -p gpui_platform --test native`
 with `--features x11` or `--features wayland` on Linux. The
 [Linux window script](./.github/scripts/linux-window-tests.sh) runs the ordinary
-X11 cases on bare Xvfb before starting Openbox for the managed cases. On Wayland
-it runs both groups under Sway. Use the [transition helpers](./crates/gpui_platform/tests/native/transition.rs)
+X11 cases on bare Xvfb before starting Openbox for the managed cases. It uses
+`xprop` to simulate minimizing a window without unmapping it. On Wayland it
+runs both groups under Sway. Use the [transition helpers](./crates/gpui_platform/tests/native/transition.rs)
 to subscribe before making a request and wait for the state you need, not a
 specific number of callbacks.
 

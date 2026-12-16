@@ -23,6 +23,8 @@ cfg_select! {
         mod window;
         #[cfg(target_os = "macos")]
         mod macos;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        mod x11;
 
         fn main() {
             runner::run();
