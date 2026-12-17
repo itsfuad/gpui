@@ -585,7 +585,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    bounds.origin.x.0,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -595,7 +595,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                bounds.origin.x.0 as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -620,19 +620,6 @@ impl X11WindowState {
                 ),
             )?;
 
-            let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
-            if reply.x == 0 && reply.y == 0 {
-                bounds.origin.x.0 += 2;
-                // Work around a bug where our rendered content appears
-                // outside the window bounds when opened at the default position
-                // (14px, 49px on X + Gnome + Ubuntu 22).
-                let x = bounds.origin.x.0;
-                let y = bounds.origin.y.0;
-                check_reply(
-                    || format!("X11 ConfigureWindow failed. x: {}, y: {}", x, y),
-                    xcb.configure_window(x_window, &xproto::ConfigureWindowAux::new().x(x).y(y)),
-                )?;
-            }
             if let Some(titlebar) = params.titlebar
                 && let Some(title) = titlebar.title
             {
@@ -1915,11 +1902,11 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {
-            return;
+            return gpui::DrawOutcome::Presented;
         };
 
         if renderer.device_lost() {
@@ -1939,7 +1926,7 @@ impl PlatformWindow for X11Window {
             }
 
             inner.redraw_requested = true;
-            return;
+            return gpui::DrawOutcome::Presented;
         }
 
         renderer.draw(scene);
@@ -1947,6 +1934,7 @@ impl PlatformWindow for X11Window {
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
         }
+        gpui::DrawOutcome::Presented
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
