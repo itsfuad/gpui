@@ -4181,6 +4181,17 @@ mod tests {
     }
 
     #[test]
+    fn bounds_containment_allows_shared_edges() {
+        let outer = Bounds::new(point(2, 3), size(10, 20));
+        assert!(outer.is_contained_within(&outer));
+        assert!(Bounds::new(point(7, 8), size(5, 5)).is_contained_within(&outer));
+        assert!(Bounds::new(point(7, 8), size(4, 15)).is_contained_within(&outer));
+        assert!(!Bounds::new(point(7, 8), size(6, 5)).is_contained_within(&outer));
+        assert!(!Bounds::new(point(7, 8), size(4, 16)).is_contained_within(&outer));
+        assert!(!outer.contains(&outer.bottom_right()));
+    }
+
+    #[test]
     fn test_bounds_intersects() {
         let bounds1 = Bounds {
             origin: Point { x: 0.0, y: 0.0 },
