@@ -773,6 +773,7 @@ pub(crate) struct DeferredDraw {
     deferred_in: FrameRecordId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
+    image_cache: Option<AnyImageCache>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     element: Option<AnyElement>,
@@ -4415,6 +4416,7 @@ impl Window {
                         rem_size,
                         absolute_offset,
                         content_mask,
+                        image_cache,
                     ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
@@ -4428,6 +4430,7 @@ impl Window {
                             deferred_draw.rem_size,
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
+                            deferred_draw.image_cache.clone(),
                         )
                     };
                     self.rendered_frame
@@ -4443,7 +4446,9 @@ impl Window {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
                                     window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
+                                        window.with_image_cache(image_cache, |window| {
+                                            element.prepaint(window, cx);
+                                        });
                                     });
                                 });
                             });
@@ -4501,8 +4506,8 @@ impl Window {
                 .expect("prepainted deferred draw must have a record");
 
             if let Some(mut element) = element {
-                let (parent_node, current_view, content_mask, rem_size) = {
-                    let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
+                let (parent_node, current_view, content_mask, rem_size, image_cache) = {
+                    let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
                     (
@@ -4510,6 +4515,7 @@ impl Window {
                         deferred_draw.current_view,
                         deferred_draw.content_mask,
                         deferred_draw.rem_size,
+                        deferred_draw.image_cache.take(),
                     )
                 };
                 self.rendered_frame
@@ -4521,7 +4527,9 @@ impl Window {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
-                                    element.paint(window, cx);
+                                    window.with_image_cache(image_cache, |window| {
+                                        element.paint(window, cx);
+                                    });
                                 });
                             });
                         });
@@ -5104,6 +5112,7 @@ impl Window {
             deferred_in: self.rendered_frame.records.current_id(),
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            image_cache: self.resolve_image_cache(None),
             content_mask,
             rem_size: self.rem_size(),
             priority,

@@ -1,6 +1,7 @@
 use crate::{
-    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled, Window,
+    AnyElement, AnyImageCache, App, Bounds, Display, Element, ElementId, GlobalElementId,
+    ImageCacheProvider, InspectorElementId, LayoutId, ParentElement, Pixels, Style,
+    StyleRefinement, Styled, Window,
 };
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -9,15 +10,39 @@ use smallvec::SmallVec;
 /// Note that this could as simple as passing an `Entity<T: ImageCache>`
 pub fn image_cache(image_cache_provider: impl ImageCacheProvider) -> ImageCacheElement {
     ImageCacheElement {
-        image_cache_provider: Box::new(image_cache_provider),
+        image_cache: Box::new(ImageCacheScope::new(image_cache_provider)),
         style: StyleRefinement::default(),
         children: SmallVec::default(),
     }
 }
 
+// A provider can create a new cache on each call. Keep the cache from layout
+// alongside the provider so divs without a cache don't need extra storage.
+pub(super) struct ImageCacheScope<P: ?Sized> {
+    pub(super) cache: Option<AnyImageCache>,
+    provider: P,
+}
+
+impl<P: ImageCacheProvider> ImageCacheScope<P> {
+    pub(super) fn new(provider: P) -> Self {
+        Self {
+            cache: None,
+            provider,
+        }
+    }
+}
+
+impl<P: ImageCacheProvider + ?Sized> ImageCacheScope<P> {
+    pub(super) fn resolve(&mut self, window: &mut Window, cx: &mut App) -> AnyImageCache {
+        let cache = self.provider.provide(window, cx);
+        self.cache = Some(cache.clone());
+        cache
+    }
+}
+
 /// An image cache element.
 pub struct ImageCacheElement {
-    image_cache_provider: Box<dyn ImageCacheProvider>,
+    image_cache: Box<ImageCacheScope<dyn ImageCacheProvider>>,
     style: StyleRefinement,
     children: SmallVec<[AnyElement; 2]>,
 }
@@ -53,7 +78,7 @@ impl Element for ImageCacheElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let image_cache = self.image_cache_provider.provide(window, cx);
+        let image_cache = self.image_cache.resolve(window, cx);
         window.with_image_cache(Some(image_cache), |window| {
             let child_layout_ids = self
                 .children
@@ -81,9 +106,11 @@ impl Element for ImageCacheElement {
             return;
         }
 
-        for child in &mut self.children {
-            child.prepaint(window, cx);
-        }
+        window.with_image_cache(self.image_cache.cache.clone(), |window| {
+            for child in &mut self.children {
+                child.prepaint(window, cx);
+            }
+        });
     }
 
     fn paint(
@@ -101,8 +128,7 @@ impl Element for ImageCacheElement {
             return;
         }
 
-        let image_cache = self.image_cache_provider.provide(window, cx);
-        window.with_image_cache(Some(image_cache), |window| {
+        window.with_image_cache(self.image_cache.cache.take(), |window| {
             for child in &mut self.children {
                 child.paint(window, cx);
             }
