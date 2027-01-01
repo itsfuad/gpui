@@ -208,16 +208,45 @@ mod tests {
         assert_eq!(cache.read_with(cx, |cache, _| cache.0), 2);
     }
 
+    struct Icon;
+
+    impl Render for Icon {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            img("icon.png").size(px(16.))
+        }
+    }
+
+    #[gpui::test]
+    fn pending_retained_image_notifies_a_second_view(cx: &mut TestAppContext) {
+        use futures::{FutureExt, StreamExt};
+
+        let cache = cx.update(RetainAllImageCache::new);
+        let first = cx.new(|_| Icon);
+        let second = cx.new(|_| Icon);
+        let mut notifications = cx.notifications(&second);
+        let mut window = cx.add_empty_window();
+        let draw = |window: &mut crate::VisualTestContext| {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                image_cache(cache.clone())
+                    .child(first.clone())
+                    .child(second.clone())
+            });
+            assert_eq!(cache.read_with(cx, |cache, _| cache.len()), 1);
+            cx.run_until_parked();
+        };
+
+        draw(&mut window);
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+        draw(&mut window);
+        assert_eq!(notifications.next().now_or_never(), None);
+
+        window.update(|window, cx| cache.update(cx, |cache, cx| cache.clear(window, cx)));
+        draw(&mut window);
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+    }
+
     #[gpui::test]
     fn cached_view_redraws_when_inherited_image_cache_changes(cx: &mut TestAppContext) {
-        struct Icon;
-
-        impl Render for Icon {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                img("icon.png").size(px(16.))
-            }
-        }
-
         struct Root {
             cache: Entity<CountingCache>,
             icon: Entity<Icon>,

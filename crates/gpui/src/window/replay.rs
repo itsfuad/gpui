@@ -134,10 +134,7 @@ impl Window {
                 let cache_key = ViewCacheKey {
                     bounds,
                     content_mask: window.content_mask(),
-                    image_cache: window
-                        .image_cache_stack
-                        .last()
-                        .map(|cache| cache.entity_id()),
+                    image_cache: window.current_image_cache().map(|cache| cache.entity_id()),
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),

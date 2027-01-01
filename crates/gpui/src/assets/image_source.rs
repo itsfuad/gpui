@@ -100,8 +100,11 @@ impl ImageSource {
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         match self {
             ImageSource::Resource(resource) => {
-                if let Some(cache) = window.resolve_image_cache(explicit_cache) {
-                    cache.load_owned(resource, window, cx)
+                if let Some(cache) = explicit_cache.or_else(|| window.current_image_cache()) {
+                    if let Some(item) = cache.retained_item(resource, cx) {
+                        return item.use_image(window);
+                    }
+                    cache.clone().load_owned(resource, window, cx)
                 } else {
                     window.use_asset::<ImgResourceLoader>(resource, cx)
                 }

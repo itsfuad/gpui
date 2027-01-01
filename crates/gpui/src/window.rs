@@ -5112,7 +5112,7 @@ impl Window {
             deferred_in: self.rendered_frame.records.current_id(),
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
-            image_cache: self.resolve_image_cache(None),
+            image_cache: self.current_image_cache().cloned(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
@@ -6237,11 +6237,8 @@ impl Window {
         result
     }
 
-    pub(crate) fn resolve_image_cache(
-        &self,
-        explicit: Option<&AnyImageCache>,
-    ) -> Option<AnyImageCache> {
-        explicit.or_else(|| self.image_cache_stack.last()).cloned()
+    pub(crate) fn current_image_cache(&self) -> Option<&AnyImageCache> {
+        self.image_cache_stack.last()
     }
 
     #[cfg(debug_assertions)]

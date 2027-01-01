@@ -28,6 +28,17 @@ impl<I: ImageCache> From<Entity<I>> for AnyImageCache {
 }
 
 impl AnyImageCache {
+    // Retain-all entries can register a waiting view without updating the cache
+    // entity. Other caches may need to update their eviction order on every hit.
+    pub(super) fn retained_item<'a>(
+        &self,
+        resource: &Resource,
+        cx: &'a App,
+    ) -> Option<&'a ImageCacheItem> {
+        let cache = self.image_cache.read_as::<RetainAllImageCache>(cx)?;
+        cache.0.get(&hash(resource))
+    }
+
     pub(crate) fn entity_id(&self) -> crate::EntityId {
         self.image_cache.entity_id()
     }
