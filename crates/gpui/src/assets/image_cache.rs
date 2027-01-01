@@ -11,7 +11,7 @@ use std::{fmt, sync::Arc};
 pub struct AnyImageCache {
     image_cache: AnyEntity,
     load_fn: fn(
-        image_cache: &AnyEntity,
+        image_cache: AnyEntity,
         resource: &Resource,
         window: &mut Window,
         cx: &mut App,
@@ -40,7 +40,18 @@ impl AnyImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        (self.load_fn)(&self.image_cache, resource, window, cx)
+        self.clone().load_owned(resource, window, cx)
+    }
+
+    // Image elements already own a resolved cache handle. Consume it for the
+    // downcast instead of cloning the entity a second time for each lookup.
+    pub(super) fn load_owned(
+        self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        (self.load_fn)(self.image_cache, resource, window, cx)
     }
 }
 
@@ -49,12 +60,12 @@ mod any_image_cache {
     use std::sync::Arc;
 
     pub(super) fn load<I: 'static + ImageCache>(
-        image_cache: &AnyEntity,
+        image_cache: AnyEntity,
         resource: &Resource,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let image_cache = image_cache.clone().downcast::<I>().unwrap();
+        let image_cache = image_cache.downcast::<I>().unwrap();
         image_cache.update(cx, |image_cache, cx| image_cache.load(resource, window, cx))
     }
 }

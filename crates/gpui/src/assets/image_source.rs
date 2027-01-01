@@ -23,39 +23,32 @@ pub enum ImageSource {
     Custom(Arc<dyn Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>>>),
 }
 
-fn is_uri(uri: &str) -> bool {
-    url::Url::from_str(uri).is_ok()
-}
-
 impl From<SharedUri> for ImageSource {
     fn from(value: SharedUri) -> Self {
         Self::Resource(Resource::Uri(value))
     }
 }
 
-impl<'a> From<&'a str> for ImageSource {
-    fn from(s: &'a str) -> Self {
-        if is_uri(s) {
-            Self::Resource(Resource::Uri(s.to_string().into()))
-        } else {
-            Self::Resource(Resource::Embedded(s.to_string().into()))
-        }
+impl From<&str> for ImageSource {
+    fn from(s: &str) -> Self {
+        Self::from(SharedString::from(s))
     }
 }
 
 impl From<String> for ImageSource {
     fn from(s: String) -> Self {
-        if is_uri(&s) {
-            Self::Resource(Resource::Uri(s.into()))
-        } else {
-            Self::Resource(Resource::Embedded(s.into()))
-        }
+        Self::from(SharedString::from(s))
     }
 }
 
 impl From<SharedString> for ImageSource {
     fn from(s: SharedString) -> Self {
-        s.as_ref().into()
+        // Without a scheme separator, an asset name cannot be an absolute URL.
+        if s.contains(':') && url::Url::from_str(&s).is_ok() {
+            Self::Resource(Resource::Uri(s.into()))
+        } else {
+            Self::Resource(Resource::Embedded(s))
+        }
     }
 }
 
@@ -101,14 +94,14 @@ where
 impl ImageSource {
     pub(crate) fn use_data(
         &self,
-        cache: Option<AnyImageCache>,
+        explicit_cache: Option<&AnyImageCache>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         match self {
             ImageSource::Resource(resource) => {
-                if let Some(cache) = cache {
-                    cache.load(resource, window, cx)
+                if let Some(cache) = window.resolve_image_cache(explicit_cache) {
+                    cache.load_owned(resource, window, cx)
                 } else {
                     window.use_asset::<ImgResourceLoader>(resource, cx)
                 }
@@ -130,7 +123,7 @@ impl ImageSource {
         match self {
             ImageSource::Resource(resource) => {
                 if let Some(cache) = cache {
-                    cache.load(resource, window, cx)
+                    cache.load_owned(resource, window, cx)
                 } else {
                     window.get_asset::<ImgResourceLoader>(resource, cx)
                 }
@@ -226,5 +219,30 @@ impl Image {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_asset_cached(self: &Arc<Self>, cx: &App) -> bool {
         ImageSource::Image(self.clone()).is_asset_cached(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_sources_distinguish_uris_from_embedded_assets() {
+        for (name, expected) in [
+            ("icon.png", Resource::Embedded("icon.png".into())),
+            ("icons/a:b", Resource::Embedded("icons/a:b".into())),
+            ("asset:icon", Resource::Uri("asset:icon".into())),
+        ] {
+            for source in [
+                ImageSource::from(name),
+                ImageSource::from(name.to_owned()),
+                ImageSource::from(SharedString::from(name)),
+            ] {
+                let ImageSource::Resource(resource) = source else {
+                    panic!("expected a resource for {name}");
+                };
+                assert_eq!(resource, expected);
+            }
+        }
     }
 }

@@ -199,8 +199,7 @@ impl Element for Img {
                 |mut style, window, cx| {
                     let mut replacement_id = None;
 
-                    let cache = window.resolve_image_cache(self.image_cache.as_ref());
-                    match self.source.use_data(cache, window, cx) {
+                    match self.source.use_data(self.image_cache.as_ref(), window, cx) {
                         Some(Ok(data)) => {
                             let frame_count = data.frame_count();
                             let max_frame_index = frame_count.saturating_sub(1);
@@ -373,7 +372,6 @@ impl Element for Img {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let source = self.source.clone();
         self.interactivity.paint(
             global_id,
             inspector_id,
@@ -387,8 +385,8 @@ impl Element for Img {
                     return;
                 }
 
-                let cache = window.resolve_image_cache(self.image_cache.as_ref());
-                if let Some(Ok(data)) = source.use_data(cache, window, cx) {
+                if let Some(Ok(data)) = self.source.use_data(self.image_cache.as_ref(), window, cx)
+                {
                     if data.frame_count() == 0 {
                         return;
                     }
