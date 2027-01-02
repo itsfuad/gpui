@@ -62,11 +62,12 @@ impl App {
             return;
         }
 
-        self.propagate();
-        self.dispatch_global_action_phase(action, DispatchPhase::Capture, None);
-        if self.is_propagating() {
-            self.dispatch_global_action_phase(action, DispatchPhase::Bubble, None);
-        }
+        self.with_own_propagation(|cx| {
+            cx.dispatch_global_action_phase(action, DispatchPhase::Capture, None);
+            if cx.is_propagating() {
+                cx.dispatch_global_action_phase(action, DispatchPhase::Bubble, None);
+            }
+        });
     }
 
     pub(crate) fn dispatch_global_action_phase(
@@ -92,7 +93,7 @@ impl App {
             match window.as_deref_mut() {
                 Some(window) => {
                     window.invoke_action_handler(action, phase, self, |action, phase, _, cx| {
-                        listener(action, phase, cx);
+                        listener(action.as_any(), phase, cx);
                     })
                 }
                 None => listener(action.as_any(), phase, self),

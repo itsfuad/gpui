@@ -495,7 +495,7 @@ impl Interactivity {
         self.keyboard_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
-                let action = action.downcast_ref().unwrap();
+                let action = action.as_any().downcast_ref().unwrap();
                 if phase == DispatchPhase::Capture {
                     (listener)(action, window, cx)
                 } else {
@@ -515,7 +515,7 @@ impl Interactivity {
         self.keyboard_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
-                let action = action.downcast_ref().unwrap();
+                let action = action.as_any().downcast_ref().unwrap();
                 if phase == DispatchPhase::Bubble {
                     (listener)(action, window, cx)
                 }
@@ -525,7 +525,8 @@ impl Interactivity {
 
     /// Bind the given callback to an action dispatch, based on a dynamic action parameter
     /// instead of a type parameter. Useful for component libraries that want to expose
-    /// action bindings to their users.
+    /// action bindings to their users. The parameter determines the action type;
+    /// the listener receives the action that was dispatched.
     /// The imperative API equivalent to [`InteractiveElement::on_boxed_action`].
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
@@ -534,12 +535,11 @@ impl Interactivity {
         action: &dyn Action,
         listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
     ) {
-        let action = action.boxed_clone();
         self.keyboard_mut().action_listeners.push((
-            (*action).type_id(),
-            Box::new(move |_, phase, window, cx| {
+            action.as_any().type_id(),
+            Box::new(move |action, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
-                    (listener)(&*action, window, cx)
+                    (listener)(action, window, cx)
                 }
             }),
         ));
@@ -637,6 +637,11 @@ impl Interactivity {
     }
 
     /// Use the given predicate to determine whether or not a drop event should be dispatched to this element.
+    ///
+    /// A rejected drag doesn't fall through to the elements behind this one, such as its ancestors. They
+    /// don't receive the drop, and their `drag_over` styles don't apply while the pointer is over this
+    /// element. This only concerns drags of a type that this element has an `on_drop` listener for.
+    ///
     /// The imperative API equivalent to [`InteractiveElement::can_drop`].
     pub fn can_drop(
         &mut self,
@@ -1204,7 +1209,8 @@ pub trait InteractiveElement: Sized {
 
     /// Bind the given callback to an action dispatch, based on a dynamic action parameter
     /// instead of a type parameter. Useful for component libraries that want to expose
-    /// action bindings to their users.
+    /// action bindings to their users. The parameter determines the action type;
+    /// the listener receives the action that was dispatched.
     /// The fluent API equivalent to [`Interactivity::on_boxed_action`].
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
@@ -1329,6 +1335,11 @@ pub trait InteractiveElement: Sized {
     }
 
     /// Use the given predicate to determine whether or not a drop event should be dispatched to this element.
+    ///
+    /// A rejected drag doesn't fall through to the elements behind this one, such as its ancestors. They
+    /// don't receive the drop, and their `drag_over` styles don't apply while the pointer is over this
+    /// element. This only concerns drags of a type that this element has an `on_drop` listener for.
+    ///
     /// The fluent API equivalent to [`Interactivity::can_drop`].
     fn can_drop(
         mut self,
@@ -1857,6 +1868,12 @@ type ExternalDragPayloadResolver =
 
 type DropListener = Box<dyn Fn(&dyn Any, &mut Window, &mut App) + 'static>;
 
+fn handles_drop_of(listeners: &[(TypeId, DropListener)], dragged: TypeId) -> bool {
+    listeners
+        .iter()
+        .any(|(listener_type, _)| *listener_type == dragged)
+}
+
 type CanDropPredicate = Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> bool + 'static>;
 
 pub(crate) struct TooltipBuilder {
@@ -1874,7 +1891,7 @@ pub(crate) type ModifiersChangedListener =
     Box<dyn Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static>;
 
 pub(crate) type ActionListener =
-    Box<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
+    Box<dyn Fn(&dyn Action, DispatchPhase, &mut Window, &mut App) + 'static>;
 
 /// Interactivity state displayed an manipulated in the inspector.
 #[derive(Clone)]
@@ -2197,10 +2214,20 @@ impl Interactivity {
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                Some(window.insert_element_hitbox(
+                                    global_id,
+                                    bounds,
+                                    self.hitbox_behavior,
+                                ))
                             } else {
                                 None
                             };
+
+                            if let Some(hitbox) = hitbox.as_ref()
+                                && self.rejects_active_drag(hitbox, window, cx)
+                            {
+                                window.rendered_frame.records.push_drag_rejection(hitbox.id);
+                            }
 
                             // Window prepaint checks whether the active tooltip is still hovered
                             // after this, so it needs the bounds from this frame rather than the
@@ -2245,6 +2272,24 @@ impl Interactivity {
                 })
             },
         )
+    }
+
+    /// Whether the pointer is over `hitbox` with a drag that this element handles but rejects.
+    fn rejects_active_drag(&self, hitbox: &Hitbox, window: &mut Window, cx: &mut App) -> bool {
+        let Some(drag) = &self.drag_drop else {
+            return false;
+        };
+        let Some(can_drop) = &drag.can_drop_predicate else {
+            return false;
+        };
+        hitbox
+            .bounds
+            .intersect(&hitbox.content_mask.bounds)
+            .contains(&window.mouse_position())
+            && cx.active_drag_matches(|value, cx| {
+                handles_drop_of(&drag.drop_listeners, value.type_id())
+                    && !can_drop(value, window, cx)
+            })
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
@@ -2381,6 +2426,13 @@ impl Interactivity {
                     window
                         .rendered_frame
                         .record_debug_bounds(debug_selector.clone(), bounds);
+                }
+
+                let binds_click_listeners = style.visibility != Visibility::Hidden
+                    && hitbox.is_some()
+                    && self.has_press_listeners();
+                if !binds_click_listeners && let Some(element_state) = element_state.as_deref() {
+                    element_state.end_press_on_release(window);
                 }
 
                 if style.visibility == Visibility::Hidden {
@@ -2595,6 +2647,16 @@ impl Interactivity {
         }
     }
 
+    /// Whether a mouse press on this element can become a click or a drag.
+    fn has_press_listeners(&self) -> bool {
+        !self.click_listeners.is_empty()
+            || !self.aux_click_listeners.is_empty()
+            || self
+                .drag_drop
+                .as_ref()
+                .is_some_and(|drag| drag.drag_listener.is_some())
+    }
+
     fn paint_mouse_listeners(
         &mut self,
         hitbox: &Hitbox,
@@ -2630,6 +2692,7 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
+        let has_press_listeners = self.has_press_listeners();
         let (mut drag_listener, drop_listeners, can_drop_predicate) = self
             .drag_drop
             .as_mut()
@@ -2655,31 +2718,28 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    if !handles_drop_of(&drop_listeners, drag_state_type) {
+                        return;
                     }
+                    cx.dispatch_drag_drop(window, |value, window, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (drop_state_type, listener) in &drop_listeners {
+                            if *drop_state_type == drag_state_type {
+                                listener(value, window, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    });
                 }
             });
         }
 
         if let Some(element_state) = element_state {
-            if !click_listeners.is_empty()
-                || !aux_click_listeners.is_empty()
-                || drag_listener.is_some()
-            {
+            if has_press_listeners {
                 let pending_mouse_down = element_state
                     .pending_mouse_down
                     .get_or_insert_with(Default::default)
@@ -2835,19 +2895,16 @@ impl Interactivity {
                         // so that it happens even if another event handler stops
                         // propagation.
                         DispatchPhase::Capture => {
-                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
-                            } else if pending_mouse_down.is_some() {
-                                // Clear the pending mouse down event (without firing click handlers)
-                                // if the hitbox is not being hovered.
-                                // This avoids dragging elements that changed their position
-                                // immediately after being clicked.
-                                // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
+                            let released = take_released_press(&pending_mouse_down, event);
+                            if released.is_some() {
                                 window.refresh();
                             }
+                            // Clear the pending mouse down event (without firing click handlers)
+                            // if the hitbox is not being hovered.
+                            // This avoids dragging elements that changed their position
+                            // immediately after being clicked.
+                            // See https://github.com/zed-industries/zed/issues/24600 for more details
+                            captured_mouse_down = released.filter(|_| hitbox.is_hovered(window));
                         }
                         // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
@@ -3051,7 +3108,7 @@ impl Interactivity {
         }
 
         for (action_type, listener) in keyboard.action_listeners.drain(..) {
-            window.on_action(action_type, listener)
+            window.on_action_inner(action_type, listener)
         }
     }
 
@@ -3246,13 +3303,13 @@ impl Interactivity {
                     if let Some(group_hitbox_id) =
                         self.group_hitbox(&group_drag_style.group, Some(hitbox), window, cx)
                         && *state_type == value.type_id()
-                        && group_hitbox_id.is_hovered(window)
+                        && group_hitbox_id.id().is_dragged_over(window)
                     {
                         style.refine(&group_drag_style.style);
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
-                    if *state_type == value.type_id() && hitbox.is_hovered(window) {
+                    if *state_type == value.type_id() && hitbox.id.is_dragged_over(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
@@ -3393,6 +3450,38 @@ pub struct InteractiveElementState {
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
+impl InteractiveElementState {
+    /// Ends a press that began when the element still handled clicks, so that a later
+    /// release can't complete it.
+    fn end_press_on_release(&self, window: &mut Window) {
+        let Some(pending_mouse_down) = self
+            .pending_mouse_down
+            .as_ref()
+            .filter(|pending| pending.borrow().is_some())
+            .cloned()
+        else {
+            return;
+        };
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture
+                && take_released_press(&pending_mouse_down, event).is_some()
+            {
+                window.refresh();
+            }
+        });
+    }
+}
+
+/// Takes the pending press if `event` releases the button that started it.
+fn take_released_press(
+    pending_mouse_down: &RefCell<Option<MouseDownEvent>>,
+    event: &MouseUpEvent,
+) -> Option<MouseDownEvent> {
+    pending_mouse_down
+        .borrow_mut()
+        .take_if(|mouse_down| mouse_down.button == event.button)
+}
+
 /// Whether or not the element or a group that contains it is clicked by the mouse.
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 pub struct ElementClickedState {
@@ -3416,11 +3505,15 @@ pub(crate) enum GroupHitbox {
 }
 
 impl GroupHitbox {
-    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
+    fn id(&self) -> HitboxId {
         match self {
-            Self::Static(id) => id.is_hovered(window),
-            Self::Dynamic(cell) => cell.get().is_hovered(window),
+            Self::Static(id) => *id,
+            Self::Dynamic(cell) => cell.get(),
         }
+    }
+
+    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
+        self.id().is_hovered(window)
     }
 }
 
@@ -5156,6 +5249,223 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_drop_reaches_every_matching_listener_and_removes_the_preview(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct OtherItem;
+        struct View {
+            accepts_drop: bool,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                struct Preview;
+                impl Render for Preview {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        div().size(px(10.)).bg(crate::red())
+                    }
+                }
+
+                let accepts_drop = self.accepts_drop;
+                let log = |entry| {
+                    let log = self.log.clone();
+                    move || log.borrow_mut().push(entry)
+                };
+                let (predicate, first, other, second) =
+                    (log("can_drop"), log("first"), log("other"), log("second"));
+                let outer = log("outer");
+                div()
+                    .size_full()
+                    .on_mouse_up(crate::MouseButton::Left, move |_, _, _| outer())
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| Preview)),
+                    )
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .can_drop(move |_, _, _| {
+                                predicate();
+                                accepts_drop
+                            })
+                            .on_drop(move |_: &DraggedItem, _, cx| {
+                                assert!(!cx.has_active_drag());
+                                first();
+                            })
+                            .on_drop(move |_: &OtherItem, _, _| other())
+                            .on_drop(move |_: &DraggedItem, _, _| second()),
+                    )
+            }
+        }
+
+        for (accepts_drop, expected) in [
+            (true, &["can_drop", "first", "second"][..]),
+            (false, &["can_drop", "outer"]),
+        ] {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
+                accepts_drop,
+                log: log.clone(),
+            });
+            let previews = |cx: &mut VisualTestContext| {
+                cx.run_frame();
+                cx.update(|window, _| window.painted_quads().len())
+            };
+
+            let left = crate::MouseButton::Left;
+            let target = point(px(25.), px(45.));
+            cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+            cx.simulate_mouse_move(target, left, Modifiers::none());
+            assert_eq!(previews(&mut cx), 1);
+
+            // Painting drag-over styles also asks `can_drop`.
+            log.borrow_mut().clear();
+            cx.simulate_mouse_up(target, left, Modifiers::none());
+            assert_eq!(*log.borrow(), expected, "accepts drop: {accepts_drop}");
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(previews(&mut cx), 0, "accepts drop: {accepts_drop}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_child_that_rejects_a_drag_hides_it_from_its_ancestors(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct OtherItem;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Child {
+            Accepts,
+            Rejects,
+            RejectsOtherType,
+        }
+
+        struct ChildView {
+            child: Child,
+            drops: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for ChildView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.drops.clone();
+                let target = div().size_full();
+                match self.child {
+                    Child::Accepts => target.on_drop(move |_: &DraggedItem, _, _| {
+                        drops.borrow_mut().push("child");
+                    }),
+                    Child::Rejects => target
+                        .can_drop(|_, _, cx| {
+                            assert!(!cx.has_active_drag());
+                            false
+                        })
+                        .on_drop(|_: &DraggedItem, _, _| panic!("the child rejects drops")),
+                    Child::RejectsOtherType => target
+                        .can_drop(|_, _, _| false)
+                        .on_drop(|_: &OtherItem, _, _| panic!("the child rejects drops")),
+                }
+            }
+        }
+
+        struct View {
+            child: Entity<ChildView>,
+            drops: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.drops.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div()
+                            .group("parent")
+                            .size(px(100.))
+                            .bg(crate::red())
+                            .drag_over::<DraggedItem>(|style, _, _, _| style.bg(crate::blue()))
+                            .on_drop(move |_: &DraggedItem, _, _| {
+                                drops.borrow_mut().push("parent");
+                            })
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .bg(crate::red())
+                                    .group_drag_over::<DraggedItem>("parent", |style| {
+                                        style.bg(crate::blue())
+                                    }),
+                            )
+                            .child(
+                                self.child
+                                    .clone()
+                                    .cached(crate::StyleRefinement::default().size(px(50.))),
+                            ),
+                    )
+            }
+        }
+
+        let over_child = point(px(25.), px(45.));
+        let over_parent = point(px(80.), px(110.));
+        for (child, highlights_parent, expected_drop) in [
+            (Child::Accepts, true, Some("child")),
+            (Child::Rejects, false, None),
+            (Child::RejectsOtherType, true, Some("parent")),
+        ] {
+            let drops = Rc::new(RefCell::new(Vec::new()));
+            let (view, mut cx) = cx.add_window_view(|_, cx| View {
+                child: cx.new(|_| ChildView {
+                    child,
+                    drops: drops.clone(),
+                }),
+                drops: drops.clone(),
+            });
+            let assert_highlighted = |expected: bool, cx: &mut VisualTestContext| {
+                cx.run_frame();
+                let color = if expected {
+                    crate::blue()
+                } else {
+                    crate::red()
+                };
+                cx.update(|window, _| {
+                    let quads = window.painted_quads();
+                    assert_eq!(quads.len(), 2);
+                    for quad in quads {
+                        assert_eq!(quad.background, color.into(), "{child:?}");
+                    }
+                });
+            };
+
+            let left = crate::MouseButton::Left;
+            cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+            cx.simulate_mouse_move(over_parent, left, Modifiers::none());
+            assert_highlighted(true, &mut cx);
+            cx.simulate_mouse_move(over_child, left, Modifiers::none());
+            assert_highlighted(highlights_parent, &mut cx);
+
+            // Redraw the parent alone, reusing the child.
+            view.update(&mut cx, |_, cx| cx.notify());
+            assert_highlighted(highlights_parent, &mut cx);
+
+            cx.simulate_mouse_up(over_child, left, Modifiers::none());
+            assert_eq!(
+                drops.borrow().as_slice(),
+                expected_drop.as_slice(),
+                "{child:?}"
+            );
+            assert_highlighted(false, &mut cx);
+        }
+    }
+
+    #[gpui::test]
     fn scroll_handle_skips_rows_outside_the_viewport(cx: &mut TestAppContext) {
         let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
@@ -6052,6 +6362,120 @@ mod tests {
             window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn click_needs_the_release_of_the_pressed_button(cx: &mut TestAppContext) {
+        struct View {
+            aux: bool,
+            clicks: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let aux_clicks = self.clicks.clone();
+                div()
+                    .id("button")
+                    .size_full()
+                    .on_click(move |_, _, _| clicks.borrow_mut().push("click"))
+                    .when(self.aux, |button| {
+                        button.on_aux_click(move |_, _, _| aux_clicks.borrow_mut().push("aux"))
+                    })
+            }
+        }
+
+        let position = point(px(10.), px(10.));
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        // With an aux listener, the later press replaces the earlier one.
+        for (aux, first_release, after_first, after_second) in [
+            (false, right, &[][..], &["click"][..]),
+            (false, left, &["click"], &["click"]),
+            (true, left, &[], &["aux"]),
+            (true, right, &["aux"], &["aux"]),
+        ] {
+            let case = format!("aux: {aux}, first release: {first_release:?}");
+            let clicks = Rc::default();
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
+                aux,
+                clicks: Rc::clone(&clicks),
+            });
+            let second_release = if first_release == left { right } else { left };
+
+            cx.simulate_mouse_down(position, left, Modifiers::none());
+            cx.simulate_mouse_down(position, right, Modifiers::none());
+            cx.simulate_mouse_up(position, first_release, Modifiers::none());
+            assert_eq!(*clicks.borrow(), after_first, "{case}");
+            cx.simulate_mouse_up(position, second_release, Modifiers::none());
+            assert_eq!(*clicks.borrow(), after_second, "{case}");
+        }
+    }
+
+    #[gpui::test]
+    fn release_ends_a_press_the_element_no_longer_handles(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum Button {
+            Clickable,
+            /// Nothing else needs a hitbox.
+            Inert,
+            Hoverable,
+            Hidden,
+        }
+
+        struct View {
+            button: Button,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let on_click = move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                    clicks.set(clicks.get() + 1);
+                };
+                let button = div().id("button").size(px(20.));
+                div().size_full().child(match self.button {
+                    Button::Clickable => button.on_click(on_click),
+                    Button::Inert => button,
+                    Button::Hoverable => button.on_hover(|_, _, _| {}),
+                    Button::Hidden => button.on_click(on_click).invisible(),
+                })
+            }
+        }
+
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(100.), px(100.));
+        let left = MouseButton::Left;
+        for replacement in [Button::Inert, Button::Hoverable, Button::Hidden] {
+            let clicks = Rc::new(Cell::new(0));
+            let (view, mut cx) = cx.add_window_view(|_, _| View {
+                button: Button::Clickable,
+                clicks: clicks.clone(),
+            });
+            let set_button = |button, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.button = button;
+                    cx.notify();
+                });
+                cx.run_frame();
+            };
+
+            // Released while nothing handles clicks: the press is over.
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            set_button(replacement, &mut cx);
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            set_button(Button::Clickable, &mut cx);
+            cx.simulate_mouse_down(outside, left, Modifiers::none());
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(clicks.get(), 0, "{replacement:?}: pressed elsewhere");
+
+            // Still held when the listener returns: the press continues.
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            set_button(replacement, &mut cx);
+            set_button(Button::Clickable, &mut cx);
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(clicks.get(), 1, "{replacement:?}: still held");
+        }
     }
 
     /// A key press or auto-repeat between mouse down and mouse up must not cancel the click.

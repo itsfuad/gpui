@@ -1,14 +1,16 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     env,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
+use std::{ffi::OsString, fs::File, os::fd::AsFd};
 #[cfg(feature = "wayland")]
-use std::{io::Read as _, os::fd::AsRawFd, time::Instant};
+use std::{io::Read as _, os::fd::AsRawFd};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use anyhow::ensure;
@@ -34,6 +36,10 @@ use gpui::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
+
+/// How long foreground tasks can hold up input and frames in one pass of the
+/// event loop: half a frame at 120 Hz.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(4);
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -195,11 +201,8 @@ impl LinuxCommon {
                     let common = common.clone();
                     let session = session.clone();
                     loop_handle.insert_idle(move |_| {
-                        let pending = session.pending_turns();
-                        for _ in 0..pending {
-                            if !session.turn() {
-                                break;
-                            }
+                        let start = Instant::now();
+                        while start.elapsed() < FOREGROUND_SLICE_BUDGET && session.turn() {
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
@@ -939,9 +942,14 @@ impl Platform for LinuxPlatform {
                         ashpd::desktop::file_chooser::SaveFileRequest::default()
                             .identifier(identifier.await)
                             .modal(true)
-                            .title("Save File")
-                            .current_folder(directory)
-                            .expect("pathbuf should not be nul terminated");
+                            .title("Save File");
+                    request_builder = match request_builder.current_folder(directory) {
+                        Ok(request_builder) => request_builder,
+                        Err(err) => {
+                            let _ = done_tx.send(Err(err.into()));
+                            return;
+                        }
+                    };
 
                     if let Some(suggested_name) = suggested_name {
                         request_builder = request_builder.current_name(suggested_name.as_str());
@@ -989,7 +997,7 @@ impl Platform for LinuxPlatform {
             .background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
-                command.arg(path);
+                command.arg(launcher_path(&path).as_os_str());
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
@@ -1242,6 +1250,16 @@ fn portal_starting_directory(
     })
 }
 
+/// Keeps launchers from reading a path like `-notes.txt` as an option. `xdg-open` doesn't support
+/// `--`.
+fn launcher_path(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path).into()
+    } else {
+        path.into()
+    }
+}
+
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
 /// did.
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1327,7 +1345,7 @@ pub(super) fn reveal_path_internal(
                     path.parent().unwrap_or(Path::new(""))
                 };
                 run_open_commands(
-                    directory.as_os_str(),
+                    launcher_path(directory).as_os_str(),
                     activation_token.as_deref(),
                     &environment,
                 )
@@ -1876,6 +1894,19 @@ mod tests {
     }
 
     #[test]
+    fn launchers_do_not_read_paths_as_options() {
+        for (path, expected) in [
+            ("-notes.txt", "./-notes.txt"),
+            ("--help", "./--help"),
+            ("-dir/notes.txt", "./-dir/notes.txt"),
+            ("notes.txt", "notes.txt"),
+            ("/tmp/-notes.txt", "/tmp/-notes.txt"),
+        ] {
+            assert_eq!(launcher_path(Path::new(path)), Path::new(expected));
+        }
+    }
+
+    #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
         let event_loop = EventLoop::<()>::try_new()?;
         let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
@@ -2114,6 +2145,7 @@ mod tests {
     #[cfg(feature = "wayland")]
     mod read_fd_with_deadline {
         use super::super::{MAX_PIPE_READ_BYTES, PIPE_READ_TIMEOUT, read_fd_with_deadline};
+        use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
         use std::io::Write as _;
         use std::time::{Duration, Instant};
 
@@ -2184,17 +2216,28 @@ mod tests {
             );
         }
 
-        #[test]
-        fn accepts_no_more_than_the_limit() {
-            for (len, accepted) in [(10_000, true), (10_001, false)] {
+        #[gpui::test]
+        async fn accepts_no_more_than_the_limit(cx: &mut TestAppContext) {
+            const LIMIT: usize = 10_000;
+
+            // FreeBSD can wait for a reader even when the write fits in the pipe.
+            cx.executor().allow_blocking_threads();
+            let read_payload = async |len| {
                 let mut pipe = filedescriptor::Pipe::new().unwrap();
-                pipe.write.write_all(&vec![b'x'; len]).unwrap();
-                drop(pipe.write);
+                let writer = cx.spawn_blocking(move || pipe.write.write_all(&vec![b'x'; len]));
 
                 let deadline = Instant::now() + PIPE_READ_TIMEOUT;
-                let result = read_fd_with_deadline(pipe.read, deadline, 10_000);
-                assert_eq!(result.is_ok(), accepted, "{len} bytes: {result:?}");
-            }
+                let result = read_fd_with_deadline(pipe.read, deadline, LIMIT);
+                writer.await.unwrap();
+                result
+            };
+
+            assert_eq!(read_payload(LIMIT).await.unwrap().len(), LIMIT);
+            let err = read_payload(LIMIT + 1).await.unwrap_err();
+            assert!(
+                err.to_string().contains("more than"),
+                "unexpected error: {err}"
+            );
         }
 
         #[test]
@@ -2441,6 +2484,22 @@ mod display_mode_tests {
         assert!(
             format!("{error:#}").contains(expected),
             "expected an error containing {expected:?}, got: {error:#}"
+        );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn save_dialog_reports_a_directory_with_a_nul_byte() {
+        run_scenario(
+            "save_dialog_reports_a_directory_with_a_nul_byte",
+            WindowingModes::all(),
+            |cx| {
+                Box::pin(async move {
+                    let path =
+                        cx.update(|cx| cx.prompt_for_new_path(Path::new("bad\0directory"), None));
+                    assert!(path.await.expect("the dialog responds").is_err());
+                })
+            },
         );
     }
 }

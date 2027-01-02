@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use etagere::{AtlasAllocator, size2};
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
@@ -363,6 +363,24 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "atlas dimensions must be positive"
+        );
+        let bytes_per_pixel: usize = match kind {
+            AtlasTextureKind::Monochrome => 1,
+            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+        };
+        // Uploading a shorter slice is a validation error in `Queue::write_texture`. Check before
+        // allocating, so that a rejected upload leaves no tile behind.
+        let byte_count = (size.width.0 as usize)
+            .saturating_mul(size.height.0 as usize)
+            .saturating_mul(bytes_per_pixel);
+        ensure!(
+            bytes.len() >= byte_count,
+            "atlas upload byte length is {}, expected at least {byte_count}",
+            bytes.len()
+        );
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
@@ -630,6 +648,17 @@ struct WgpuAtlasTexture {
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
+}
+
+impl Drop for WgpuAtlasTexture {
+    fn drop(&mut self) {
+        // On WebGPU, wgpu leaves a dropped texture to the JavaScript garbage collector,
+        // which doesn't know how much GPU memory the texture holds.
+        // See https://github.com/gfx-rs/wgpu/issues/4092. Remove this once
+        // https://github.com/gfx-rs/wgpu/pull/11527 ships.
+        #[cfg(target_family = "wasm")]
+        self.texture.destroy();
+    }
 }
 
 impl WgpuAtlasTexture {

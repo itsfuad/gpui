@@ -46,8 +46,8 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimComposition, XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
-    get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    get_reply, get_valuator_axis_index, handle_connection_error, has_position_change,
+    modifiers_from_state, pressed_button_from_mask, xcb_flush,
 };
 
 use crate::linux::{
@@ -1403,13 +1403,13 @@ impl X11Client {
                         state.xcb_connection.flush().log_err();
                     };
                 }
-                let pressed_button = pressed_button_from_mask(event.button_mask[0]);
+                let pressed_button = pressed_button_from_mask(&event.button_mask);
                 let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
 
-                if event.valuator_mask[0] & 3 != 0 {
+                if has_position_change(&event.valuator_mask) {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                         position,
                         pressed_button,
@@ -1443,7 +1443,7 @@ impl X11Client {
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.mouse_focused_window = None;
-                let pressed_button = pressed_button_from_mask(event.buttons[0]);
+                let pressed_button = pressed_button_from_mask(&event.buttons);
                 let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -2229,14 +2229,17 @@ impl X11ClientState {
 // Adapted from:
 // https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
 pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
-    if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
-        return Duration::from_millis(16);
-    }
+    // Virtual displays can report made-up timings. An interval of zero would make the refresh loop
+    // spin, and a very long one would freeze the window.
+    const PLAUSIBLE_MICROS: std::ops::RangeInclusive<u64> = 100..=1_000_000;
 
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
-    log::info!("Refreshing every {}ms", micros / 1_000);
-    Duration::from_micros(micros)
+    let pixels = u64::from(mode.htotal) * u64::from(mode.vtotal);
+    let interval = (pixels * 1_000_000)
+        .checked_div(u64::from(mode.dot_clock))
+        .filter(|micros| PLAUSIBLE_MICROS.contains(micros))
+        .map_or(Duration::from_millis(16), Duration::from_micros);
+    log::info!("Refreshing every {}ms", interval.as_millis());
+    interval
 }
 
 /// Applies a visibility change to the refresh loop and reports the
@@ -2684,12 +2687,7 @@ fn get_scale_factor(
 
     // TODO: Use scale factor from XSettings here
 
-    if let Some(dpi) = resource_database
-        .get_value::<f32>("Xft.dpi", "Xft.dpi")
-        .ok()
-        .flatten()
-    {
-        let scale = dpi / 96.0; // base dpi
+    if let Some(scale) = xft_scale_factor(resource_database) {
         log::info!("Using scale factor from Xft.dpi: {}", scale);
         return scale;
     }
@@ -2868,6 +2866,19 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
         );
         1.0
     }
+}
+
+fn xft_scale_factor(resource_database: &Database) -> Option<f32> {
+    let dpi = resource_database
+        .get_value::<f32>("Xft.dpi", "Xft.dpi")
+        .ok()
+        .flatten()?;
+    let scale = dpi / 96.0; // base dpi
+    if !valid_scale_factor(scale) {
+        log::warn!("Ignoring invalid Xft.dpi: {dpi}");
+        return None;
+    }
+    Some(scale)
 }
 
 #[inline]
@@ -3355,5 +3366,53 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn refresh_interval_ignores_implausible_modes() {
+        let interval = |dot_clock, htotal, vtotal| {
+            mode_refresh_rate(&randr::ModeInfo {
+                dot_clock,
+                htotal,
+                vtotal,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            interval(148_500_000, 2200, 1125),
+            Duration::from_micros(16_666)
+        );
+        assert_eq!(
+            interval(1_000_000_000, 1000, 1000),
+            Duration::from_millis(1)
+        );
+        for (dot_clock, htotal, vtotal) in [
+            (0, 2200, 1125),
+            (148_500_000, 0, 0),
+            // Less than a frame per 1000 seconds, which rounds down to 0 mHz.
+            (60, 1920, 1080),
+            // More than a million frames per second.
+            (2_000_000, 1, 1),
+            (1, u16::MAX, u16::MAX),
+        ] {
+            assert_eq!(
+                interval(dot_clock, htotal, vtotal),
+                Duration::from_millis(16),
+                "{dot_clock} / ({htotal} * {vtotal})"
+            );
+        }
+    }
+
+    #[test]
+    fn xft_dpi_must_give_a_usable_scale_factor() {
+        let scale = |dpi: &str| {
+            let resources = format!("Xft.dpi:\t{dpi}\n");
+            xft_scale_factor(&Database::new_from_data(resources.as_bytes()))
+        };
+        assert_eq!(scale("96"), Some(1.0));
+        assert_eq!(scale("144"), Some(1.5));
+        for dpi in ["0", "-96", "nan", "inf", "large"] {
+            assert_eq!(scale(dpi), None, "{dpi}");
+        }
     }
 }

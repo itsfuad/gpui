@@ -154,6 +154,10 @@ impl Default for GestureTuning {
 /// This models deceleration only. Boundary behavior — bouncing, edge glow,
 /// clamping — is the scroll container's policy: the container is the one that
 /// knows its extents.
+///
+/// `decay_per_ms` must be above 0 and below 1, and `friction` and
+/// `pixels_per_inch` must be above 0. A release starts no momentum if they
+/// give the fling no valid duration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollPhysics {
     /// Exponential velocity decay, the `UIScrollView` model:
@@ -201,7 +205,8 @@ impl ScrollPhysics {
     }
 
     /// How long a fling released at `speed` pixels per second coasts before
-    /// it stops.
+    /// it stops. Zero if it doesn't coast: the speed is too low, or the
+    /// parameters give a time that isn't a valid [`Duration`].
     fn fling_duration(self, speed: f32) -> Duration {
         match self {
             Self::Exponential { decay_per_ms } => {
@@ -209,7 +214,7 @@ impl ScrollPhysics {
                     return Duration::ZERO;
                 }
                 let milliseconds = (MOMENTUM_STOP_VELOCITY / speed).ln() / decay_per_ms.ln();
-                Duration::from_secs_f32(milliseconds / 1000.)
+                Duration::try_from_secs_f32(milliseconds / 1000.).unwrap_or(Duration::ZERO)
             }
             Self::FrictionSpline {
                 friction,
@@ -220,7 +225,7 @@ impl ScrollPhysics {
                 }
                 let deceleration = friction_spline::deceleration(speed, friction, pixels_per_inch);
                 let seconds = (deceleration / (friction_spline::deceleration_rate() - 1.)).exp();
-                Duration::from_secs_f64(seconds)
+                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
             }
         }
     }
@@ -1930,6 +1935,58 @@ mod tests {
             now + Duration::from_millis(600),
         );
         assert!(!recognizer.has_momentum());
+    }
+
+    #[test]
+    fn physics_without_a_valid_fling_duration_start_no_momentum() {
+        let flick = |scroll_physics| {
+            let mut recognizer = TouchGestureRecognizer::new(GestureTuning {
+                scroll_physics,
+                ..GestureTuning::default()
+            });
+            let now = Instant::now();
+            let touch = TouchId(1);
+
+            recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 300.), now);
+            for step in 1..=5 {
+                recognizer.handle_event_at(
+                    &touch_event(touch, TouchPhase::Moved, 100., 300. - step as f32 * 20.),
+                    now + Duration::from_millis(step * 16),
+                );
+            }
+            let recognized = recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Ended, 100., 200.),
+                now + Duration::from_millis(6 * 16),
+            );
+            (recognized, recognizer.has_momentum())
+        };
+        let (_, has_momentum) = flick(ScrollPhysics::android());
+        assert!(has_momentum, "the flick must be fast enough to coast");
+
+        let exponential = |decay_per_ms| ScrollPhysics::Exponential { decay_per_ms };
+        let spline = |friction, pixels_per_inch| ScrollPhysics::FrictionSpline {
+            friction,
+            pixels_per_inch,
+        };
+        for scroll_physics in [
+            exponential(1.),
+            exponential(1.5),
+            exponential(-0.5),
+            exponential(f32::NAN),
+            spline(0., 160.),
+            spline(0.015, 0.),
+            spline(-0.015, 160.),
+            spline(0.015, f32::NAN),
+            // Positive, but the fling would outlast the longest `Duration`.
+            spline(f32::MIN_POSITIVE, 160.),
+        ] {
+            let (recognized, has_momentum) = flick(scroll_physics);
+            let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
+                panic!("expected the pan to end with {scroll_physics:?}, got {recognized:?}");
+            };
+            assert_eq!(scroll.touch_phase, TouchPhase::Ended, "{scroll_physics:?}");
+            assert!(!has_momentum, "{scroll_physics:?}");
+        }
     }
 
     #[test]

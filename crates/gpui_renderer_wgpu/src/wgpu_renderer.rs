@@ -77,6 +77,17 @@ struct DepthTexture {
     view: wgpu::TextureView,
 }
 
+impl Drop for DepthTexture {
+    fn drop(&mut self) {
+        // On WebGPU, wgpu leaves a dropped texture to the JavaScript garbage collector,
+        // so resizing a window would pile up depth textures.
+        // See https://github.com/gfx-rs/wgpu/issues/4092. Remove this once
+        // https://github.com/gfx-rs/wgpu/pull/11527 ships.
+        #[cfg(target_family = "wasm")]
+        self.texture.destroy();
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PodBounds {

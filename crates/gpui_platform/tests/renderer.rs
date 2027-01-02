@@ -10,7 +10,7 @@ use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
     Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
+    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, Underline, linear_color_stop,
     linear_gradient,
 };
 
@@ -224,6 +224,22 @@ fn invalid_sizes_are_rejected() -> Result<()> {
     Ok(())
 }
 
+/// Uploading them anyway would read past the end of the bytes.
+#[test]
+fn tiles_with_too_few_bytes_are_rejected() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let size = device_size(2, 2);
+    assert!(insert_image(&*atlas, 1, size, &bgra(RED).repeat(3)).is_err());
+    assert!(insert_svg(&*atlas, "short", size, &[255; 3]).is_err());
+
+    // The rejected tile isn't cached, so the same image can still be added.
+    let tile = insert_image(&*atlas, 1, size, &bgra(RED).repeat(4))?;
+    let image = renderer.render_scene_to_image(&sprite_scene(tile, 8.), device_size(8, 8))?;
+    assert_pixel(&image, 4, 4, RED);
+    Ok(())
+}
+
 /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
 /// filtering could otherwise blend in the image next to it in the atlas.
 #[test]
@@ -303,6 +319,38 @@ fn translucent_images_blend_with_opacity_corners_and_grayscale() -> Result<()> {
     })?;
     // Red's luminance is 54, a quarter of which goes over three quarters of blue.
     assert_pixel(&grayscale, 16, 16, [14, 14, 205, 255]);
+    Ok(())
+}
+
+/// A translucent underline covers what is behind it exactly as much as a quad of its color does.
+/// Strikethroughs are straight underlines to the renderer.
+#[test]
+fn translucent_underlines_blend_like_quads() -> Result<()> {
+    const SIDE: f32 = 32.;
+    let mut renderer = headless_renderer()?;
+    for (opacity, blended) in [
+        (1., BLACK),
+        (0.5, [128, 128, 128, 255]),
+        (0.25, [191, 191, 191, 255]),
+    ] {
+        let color = gpui::black().opacity(opacity);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 3. * SIDE, SIDE, gpui::white()));
+        scene.insert_primitive(solid_quad(0., 0., SIDE, SIDE, color));
+        scene.insert_primitive(underline(SIDE, SIDE, false, color));
+        scene.insert_primitive(underline(2. * SIDE, SIDE, true, color));
+        scene.finish();
+
+        let image =
+            renderer.render_scene_to_image(&scene, device_size(3 * SIDE as i32, SIDE as i32))?;
+        for (kind, x) in [("quad", 16), ("straight", 48), ("wavy", 80)] {
+            let actual = rgba_pixel(&image, x, 16);
+            assert!(
+                colors_match(actual, blended),
+                "{kind} at opacity {opacity} was {actual:?}, expected {blended:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -517,6 +565,24 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         border_color: color,
         corner_radii: Corners::default(),
         border_widths: Edges::default(),
+    }
+}
+
+/// An underline in a square `side` pixels wide whose top left corner is at (`x`, 0). Its stroke is
+/// as thick as the square, which fits one period of a wave, so both kinds cover the center.
+fn underline(x: f32, side: f32, wavy: bool, color: Hsla) -> Underline {
+    let bounds = Bounds {
+        origin: Point::new(ScaledPixels(x), ScaledPixels(0.)),
+        size: Size::new(ScaledPixels(side), ScaledPixels(side)),
+    };
+    Underline {
+        order: 0,
+        wave_thickness: ScaledPixels(side),
+        bounds,
+        content_mask: ContentMask { bounds },
+        color,
+        thickness: ScaledPixels(side),
+        wavy: wavy.into(),
     }
 }
 

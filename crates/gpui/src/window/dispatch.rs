@@ -2,7 +2,6 @@ use crate::{
     Action, App, CursorHideMode, DispatchPhase, Window,
     key_dispatch::{DispatchActionListener, DispatchNodeId},
 };
-use std::any::Any;
 
 impl Window {
     pub(super) fn dispatch_action_on_node(
@@ -67,14 +66,14 @@ impl Window {
         action: &dyn Action,
         phase: DispatchPhase,
         cx: &mut App,
-        listener: impl FnOnce(&dyn Any, DispatchPhase, &mut Window, &mut App),
+        listener: impl FnOnce(&dyn Action, DispatchPhase, &mut Window, &mut App),
     ) {
         if phase.bubble() {
             cx.stop_propagation();
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_action_handler(action, cx);
-        listener(action.as_any(), phase, self, cx);
+        listener(action, phase, self, cx);
         #[cfg(feature = "profiler")]
         self.window_profiler.end_action_handler();
     }

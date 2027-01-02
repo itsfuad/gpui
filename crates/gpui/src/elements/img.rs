@@ -2,7 +2,7 @@ use crate::{
     AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, element::ElementBox, px,
+    StyleRefinement, Styled, Window, assets::PlaybackMode, element::ElementBox, px,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -85,7 +85,10 @@ pub struct Img {
     image_cache: Option<AnyImageCache>,
 }
 
-/// Create a new image element.
+/// Create a new image element. Give it an [`id`](InteractiveElement::id) to play animations.
+///
+/// Animations too large to keep in memory are decoded while they are on screen. Currently, all
+/// elements that show the same one of these images play in sync.
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
@@ -155,12 +158,14 @@ impl DerefMut for Stateful<Img> {
 struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
-    started_loading: Option<(Instant, Task<()>)>,
+    started_loading: Option<Instant>,
 }
 
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
+    /// When to show the next frame, if the image has one and is playing.
+    frame_end: Option<Instant>,
     replacement: Option<AnyElement>,
 }
 
@@ -185,6 +190,7 @@ impl Element for Img {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
+            frame_end: None,
             replacement: None,
         };
 
@@ -201,14 +207,14 @@ impl Element for Img {
 
                     match self.source.use_data(self.image_cache.as_ref(), window, cx) {
                         Some(Ok(data)) => {
-                            let frame_count = data.frame_count();
+                            let frame_count = data.retained_frames().len();
                             let max_frame_index = frame_count.saturating_sub(1);
 
                             if let Some(state) = &mut state {
                                 state.frame_index = state.frame_index.min(max_frame_index);
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
-                                        let current_time = Instant::now();
+                                        let current_time = cx.background_executor().now();
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time - last_frame_time;
                                             let frame_duration =
@@ -217,8 +223,17 @@ impl Element for Img {
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
                                                     (state.frame_index + 1) % frame_count;
-                                                state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
+                                                // Resume from here after a long pause instead of
+                                                // rushing through the missed frames.
+                                                let late = elapsed - frame_duration;
+                                                let next_duration =
+                                                    data.frame_duration(state.frame_index);
+                                                let start = if late < next_duration {
+                                                    current_time - late
+                                                } else {
+                                                    current_time
+                                                };
+                                                state.last_frame_time = Some(start);
                                             }
                                         } else {
                                             state.last_frame_time = Some(current_time);
@@ -231,22 +246,31 @@ impl Element for Img {
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
+                                layout_state.frame_end = state.last_frame_time.and_then(|start| {
+                                    start.checked_add(data.frame_duration(frame_index))
+                                });
                             }
 
                             let image_size = data.render_size(frame_index);
+                            // An image without frames is 0x0, so the divisions below would give
+                            // NaN. A NaN ratio misses the layout cache on every draw. A NaN length
+                            // fills the element's maximum size, if it has one.
+                            let has_ratio = image_size.width > px(0.) && image_size.height > px(0.);
 
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
                             let use_intrinsic_size = style.aspect_ratio.is_none()
                                 || (style.size.width == Length::Auto
                                     && style.size.height == Length::Auto);
-                            if style.aspect_ratio.is_none() {
+                            if style.aspect_ratio.is_none() && has_ratio {
                                 style.aspect_ratio = Some(image_size.width / image_size.height);
                             }
 
                             if use_intrinsic_size && style.size.width == Length::Auto {
                                 style.size.width = match style.size.height {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if has_ratio =>
+                                    {
                                         let height_px = abs_length.to_pixels(window.rem_size());
                                         Length::Definite(
                                             px(image_size.width.0 * height_px.0
@@ -254,14 +278,18 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
+                                    Length::Definite(
+                                        DefiniteLength::Absolute(_) | DefiniteLength::Fraction(_),
+                                    )
                                     | Length::Auto => Length::Definite(image_size.width.into()),
                                 };
                             }
 
                             if use_intrinsic_size && style.size.height == Length::Auto {
                                 style.size.height = match style.size.width {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if has_ratio =>
+                                    {
                                         let width_px = abs_length.to_pixels(window.rem_size());
                                         Length::Definite(
                                             px(image_size.height.0 * width_px.0
@@ -269,17 +297,11 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
+                                    Length::Definite(
+                                        DefiniteLength::Absolute(_) | DefiniteLength::Fraction(_),
+                                    )
                                     | Length::Auto => Length::Definite(image_size.height.into()),
                                 };
-                            }
-
-                            if global_id.is_some()
-                                && data.frame_count() > 1
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
-                            {
-                                window.request_animation_frame();
                             }
                         }
                         Some(_err) => {
@@ -293,25 +315,18 @@ impl Element for Img {
                             }
                         }
                         None => {
-                            if let Some(state) = &mut state {
-                                if let Some((started_loading, _)) = state.started_loading {
-                                    if started_loading.elapsed() > LOADING_DELAY
-                                        && let Some(loading) = self.style.loading.as_ref()
-                                    {
-                                        let mut element = loading();
-                                        replacement_id = Some(element.request_layout(window, cx));
-                                        layout_state.replacement = Some(element);
-                                    }
+                            if let Some(state) = &mut state
+                                && let Some(loading) = self.style.loading.as_ref()
+                            {
+                                let now = cx.background_executor().now();
+                                let started_loading = *state.started_loading.get_or_insert(now);
+                                let show_at = started_loading + LOADING_DELAY;
+                                if now >= show_at {
+                                    let mut element = loading();
+                                    replacement_id = Some(element.request_layout(window, cx));
+                                    layout_state.replacement = Some(element);
                                 } else {
-                                    let current_view = window.current_view();
-                                    let task = window.spawn(cx, async move |cx| {
-                                        cx.background_executor().timer(LOADING_DELAY).await;
-                                        cx.update(move |_, cx| {
-                                            cx.notify(current_view);
-                                        })
-                                        .ok();
-                                    });
-                                    state.started_loading = Some((Instant::now(), task));
+                                    window.request_animation_frame_at(show_at);
                                 }
                             }
                         }
@@ -387,7 +402,7 @@ impl Element for Img {
 
                 if let Some(Ok(data)) = self.source.use_data(self.image_cache.as_ref(), window, cx)
                 {
-                    if data.frame_count() == 0 {
+                    if data.retained_frames().is_empty() {
                         return;
                     }
                     let new_bounds = self
@@ -395,16 +410,33 @@ impl Element for Img {
                         .object_fit
                         .fit(bounds, data.render_size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                    window
-                        .paint_image(
+                    let painted = if global_id.is_some() && data.stream().is_some() {
+                        let mode = if window.is_window_active() && !cx.reduce_motion() {
+                            PlaybackMode::Playing
+                        } else {
+                            PlaybackMode::Paused
+                        };
+                        window.paint_streamed_image(
                             bounds,
                             new_bounds,
                             corner_radii,
-                            data,
+                            &data,
+                            mode,
+                            self.style.grayscale,
+                            cx,
+                        )
+                    } else {
+                        window.paint_retained_image(
+                            bounds,
+                            new_bounds,
+                            corner_radii,
+                            &data,
                             layout_state.frame_index,
+                            layout_state.frame_end,
                             self.style.grayscale,
                         )
-                        .log_err();
+                    };
+                    painted.log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }
@@ -432,8 +464,9 @@ mod tests {
     use super::*;
     use crate::RenderImage;
     use crate::{
-        AppContext as _, Context, Corners, DevicePixels, ImageCacheError, IntoElement, Modifiers,
-        ParentElement as _, Render, Size, TestAppContext, canvas, div, point, px, relative, size,
+        AppContext as _, Context, Corners, DevicePixels, Empty, ImageCacheError, ImageFrame,
+        IntoElement, Modifiers, ParentElement as _, Render, RequestFrameOptions, Size,
+        TestAppContext, VisualTestContext, canvas, div, point, px, relative, size,
     };
     use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -1090,5 +1123,258 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    #[gpui::test]
+    fn image_without_frames_reuses_its_layout(cx: &mut TestAppContext) {
+        for (name, image) in [("1x1", test_image(1)), ("empty", test_image(0))] {
+            // Each image has its own window, so only its first draw creates the layout node.
+            let mut window = cx.add_empty_window();
+            let space = size(px(200.), px(200.));
+            let needs_layout = [(); 3].map(|()| {
+                let mut needs_layout = false;
+                window.draw(point(px(0.), px(0.)), space, |window, cx| {
+                    let mut image = img(ImageSource::Render(image.clone())).into_any_element();
+                    let layout_id = image.request_layout(window, cx);
+                    needs_layout = window.is_layout_dirty(layout_id);
+                    image.layout_as_root(space.into(), window, cx);
+                    Empty
+                });
+                needs_layout
+            });
+            assert_eq!(needs_layout, [true, false, false], "{name} image");
+        }
+    }
+
+    #[gpui::test]
+    fn image_without_frames_takes_no_space_on_automatic_axes(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let cases: [(fn(Img) -> Img, Size<Pixels>); 3] = [
+            (|image| image, size(px(0.), px(0.))),
+            (
+                |image| image.w(px(100.)).max_h(px(30.)),
+                size(px(100.), px(0.)),
+            ),
+            (
+                |image| image.h(px(100.)).max_w(px(30.)),
+                size(px(0.), px(100.)),
+            ),
+        ];
+        for (index, (sizing, expected)) in cases.into_iter().enumerate() {
+            window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+                div()
+                    .size_full()
+                    .child(
+                        sizing(img(ImageSource::Render(test_image(0))))
+                            .debug_selector(|| "image".into()),
+                    )
+                    .into_any_element()
+            });
+            let bounds = window
+                .debug_bounds("image")
+                .expect("the image should be laid out");
+            assert_eq!(bounds.size, expected, "sizing {index}");
+        }
+    }
+
+    /// Runs what is due and delivers a vsync. Returns whether the window drew.
+    fn draws(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        let draw_count = cx.platform_window().draw_count();
+        cx.run_frame();
+        cx.platform_window().draw_count() > draw_count
+    }
+
+    struct AnimatedImageView {
+        image: Arc<RenderImage>,
+    }
+
+    impl Render for AnimatedImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID)
+        }
+    }
+
+    #[gpui::test]
+    fn animated_image_redraws_only_when_its_frame_ends(cx: &mut TestAppContext) {
+        let frame = |colour: [u8; 4]| {
+            ImageFrame::from_bgra(1, 1, colour.to_vec(), Duration::from_millis(100)).unwrap()
+        };
+        let image = Arc::new(RenderImage::from_frames([
+            frame([0, 0, 255, 255]),
+            frame([255, 0, 0, 255]),
+        ]));
+        let window = cx.add_window(|_, _| AnimatedImageView { image });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        // The tile the window drew last: each frame of the picture has its own.
+        let shown = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| {
+                    window
+                        .rendered_frame
+                        .scene
+                        .polychrome_sprites
+                        .last()
+                        .unwrap()
+                        .tile
+                        .tile_id
+                })
+                .unwrap()
+        };
+        let first_frame = shown(cx);
+        let drawn = platform_window.draw_count();
+
+        // 50 ms into frame 0 (100 ms): a vsync draws nothing.
+        cx.advance_clock(Duration::from_millis(50));
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.draw_count(), drawn);
+
+        // Frame 0 ends at 100 ms: its wake redraws the window, and frame 1 is shown.
+        cx.advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.draw_count(), drawn + 1);
+        let second_frame = shown(cx);
+        assert_ne!(second_frame, first_frame);
+
+        // Frame 1 ends at 200 ms, and frame 0 comes back.
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.draw_count(), drawn + 2);
+        assert_eq!(shown(cx), first_frame);
+    }
+
+    type Placement = fn(Stateful<Img>) -> Stateful<Img>;
+
+    struct PlacedImageView {
+        image: Arc<RenderImage>,
+        placement: Option<Placement>,
+    }
+
+    impl Render for PlacedImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID);
+            div()
+                .size(px(50.))
+                .overflow_hidden()
+                .child(match self.placement {
+                    Some(placement) => placement(image),
+                    None => image,
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn animated_image_redraws_only_while_it_is_visible(cx: &mut TestAppContext) {
+        const DELAY: Duration = Duration::from_millis(100);
+        let hidden: [(&str, Placement); 3] = [
+            ("invisible", |image| image.invisible()),
+            ("not displayed", |image| image.hidden()),
+            ("clipped", |image| image.absolute().top(px(100.))),
+        ];
+        for (name, hide) in hidden {
+            let frame =
+                |value| ImageFrame::from_bgra(1, 1, vec![value; 4], DELAY).expect("valid frame");
+            let image = Arc::new(RenderImage::from_frames([0, 1, 2, 3].map(frame)));
+            let (view, mut cx) = cx.add_window_view(|_, _| PlacedImageView {
+                image: image.clone(),
+                placement: None,
+            });
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.run_frame();
+            let place = |placement: Option<Placement>, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.placement = placement;
+                    cx.notify();
+                });
+                assert!(draws(cx));
+            };
+            let redraws = |cx: &mut VisualTestContext| {
+                let redraws = (0..10).filter(|_| {
+                    cx.advance_clock(DELAY);
+                    draws(cx)
+                });
+                redraws.count()
+            };
+            assert_eq!(redraws(&mut cx), 10, "{name}");
+            place(Some(hide), &mut cx);
+            assert_eq!(redraws(&mut cx), 0, "{name}");
+
+            // It continues at its own pace instead of rushing through the time it missed.
+            place(None, &mut cx);
+            assert!(!draws(&mut cx), "{name}");
+            assert_eq!(redraws(&mut cx), 10, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    fn loading_placeholder_appears_after_the_delay(cx: &mut TestAppContext) {
+        struct LoadingView(Rc<Cell<bool>>);
+
+        impl Render for LoadingView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let shown = self.0.clone();
+                img(|_: &mut Window, _: &mut App| None)
+                    .id(TEST_IMG_ID)
+                    .with_loading(move || {
+                        shown.set(true);
+                        div().into_any_element()
+                    })
+            }
+        }
+
+        let shown = Rc::new(Cell::new(false));
+        let (view, mut cx) = cx.add_window_view(|_, _| LoadingView(shown.clone()));
+        draws(&mut cx);
+        cx.advance_clock(LOADING_DELAY / 2);
+        // Drawing again while the image loads doesn't restart the delay.
+        view.update(&mut cx, |_, cx| cx.notify());
+        assert!(draws(&mut cx));
+        assert!(!shown.get());
+        cx.advance_clock(LOADING_DELAY / 2);
+        assert!(draws(&mut cx));
+        assert!(shown.get());
+        cx.advance_clock(LOADING_DELAY * 2);
+        assert!(!draws(&mut cx));
+    }
+
+    #[gpui::test]
+    fn animated_image_with_the_longest_delay_does_not_overflow(cx: &mut TestAppContext) {
+        let frame = || ImageFrame::from_bgra(1, 1, vec![0; 4], Duration::MAX).unwrap();
+        let image = Arc::new(RenderImage::from_frames([frame(), frame()]));
+        let window = cx.add_window(|_, _| AnimatedImageView { image });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        assert!(platform_window.simulate_frame_request(RequestFrameOptions::default()));
+    }
+
+    #[gpui::test]
+    fn animated_images_can_be_drawn_without_a_view(cx: &mut TestAppContext) {
+        let frame = || ImageFrame::from_bgra(1, 1, vec![0; 4], Duration::from_millis(100));
+        let retained = RenderImage::from_frames([frame().unwrap(), frame().unwrap()]);
+        let streamed =
+            RenderImage::from_animation(0, move || Ok([frame(), frame()].into_iter())).unwrap();
+        for image in [retained, streamed].map(Arc::new) {
+            let mut cx = cx.add_empty_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            let bounds = size(px(10.), px(10.));
+            cx.draw(point(px(0.), px(0.)), bounds, |_, _| {
+                img(ImageSource::Render(image)).id(TEST_IMG_ID).size_full()
+            });
+            cx.run_until_parked();
+
+            let draw_count = cx.platform_window().draw_count();
+            cx.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.run_frame();
+            assert!(cx.platform_window().draw_count() > draw_count);
+        }
     }
 }
